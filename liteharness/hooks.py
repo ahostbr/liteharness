@@ -2265,6 +2265,7 @@ def register_presence() -> None:
         # Block A: Spatial identity + API cheatsheet (env-gated, no HTTP required)
         bridge_url = _bridge_url()
         if not compacting:
+            from .prompts import MEDIA_RULE as _MEDIA_RULE
             print(f"""
 [LITESUITE] You are pane {pane_id or '(not set)'} on the LiteSuite canvas, workspace {workspace_id or 'default'}.
   Bridge {bridge_url}, header `Authorization: Bearer $LITESUITE_BRIDGE_TOKEN`.
@@ -2288,9 +2289,11 @@ def register_presence() -> None:
     POST /session/register   register self for discovery
   paneId takes aliases everywhere: self / self:<agentId>.
 
-  SHOW THE HUMAN THINGS — pick the surface (pane tools auto-focus; focus:false opts out):
+  SHOW THE HUMAN THINGS — HARD RULE (the user 2026-11-25): LiteSuite running = ALL media is shown
+  through it. {_MEDIA_RULE} Pick the surface (pane tools auto-focus; focus:false opts out):
     a RESULT to look at     -> canvas action=present (image/video/model); glb -> center; image/video -> background
-    image/video/audio file  -> /canvas/media {{"path": "C:/abs/file.png"}} (forward slashes)
+    image/video/audio file  -> ask action=media path=C:/abs/file.mp4 title=... (MCP `ask`, or `lst run ask action=media`);
+                               same route over HTTP: /canvas/media {{"path": "C:/abs/file.png"}} (forward slashes)
     media URL               -> /canvas/media {{"url": "https://..."}}
     live site or HTML file  -> /canvas/browser {{"url": ...}}
     code or text file       -> /canvas/editor {{"filePath": ...}}
@@ -2354,7 +2357,7 @@ def register_presence() -> None:
             print(f"[LITEHARNESS] {agent_id} ({presence.get('name')}), role {tier}: context was "
                   f"compacted. Check your inbox watcher; send with "
                   f"`python -m liteharness.cli send <id> \"...\" --from {agent_id}`.")
-            print(_prompts.tier_card(tier))
+            print(_prompts.tier_card(tier, litesuite_hint=bool(bridge_token or pane_id)))
         else:
             _prompts.emit(tier, litesuite_hint=bool(bridge_token or pane_id))
     except Exception as exc:  # noqa: BLE001 — delivery must never kill SessionStart

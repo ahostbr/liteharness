@@ -599,13 +599,26 @@ TIER_CARDS_FILE = Path(__file__).with_name("tier_cards.json")
 TIER_CARD_MAX_BYTES = 2048
 
 
-def tier_card(tier: str) -> str:
+#: Hard rule for EVERY tier while LiteSuite is running (the user 2026-11-25: "litesuite running = all
+#: media is displayed threw it to me"). It is printed in the SessionStart cheatsheet, in the role card
+#: after every compaction (a long-lived seat compacts many times and the startup text is gone), and
+#: taught by the LiteSuite plugin's canvas-display.md. One line so the card stays under TIER_CARD_MAX_BYTES.
+MEDIA_RULE = (
+    "Every image, video, audio clip or page the human should see is shown through LiteSuite: "
+    "`ask action=media path=<abs path> title=...` (MCP `ask`, or `lst run ask action=media`; "
+    "interactive pages: Theater). A bare file path in chat is not shown. "
+    "Only when LiteSuite is down, give the path."
+)
+
+
+def tier_card(tier: str, litesuite_hint: Optional[bool] = None) -> str:
     """The <=2 KB card SessionStart(source=compact) prints instead of the full doctrine.
 
     Composed from tier_cards.json, so ratified wording is a one-file edit: the LOOP
     (only where the tier's include_loop is true), the tier's own five rules, and the
     pointer to the full doctrine plus the command that reprints it. A tier with no
-    entry gets the pointer alone.
+    entry gets the pointer alone. While LiteSuite is running (detect_mode) the media
+    hard rule (MEDIA_RULE) sits just above that pointer, for every tier.
     """
     import json
 
@@ -620,6 +633,8 @@ def tier_card(tier: str) -> str:
     if entry.get("rules"):
         lines.append(f"Your {shown} rules:")
         lines += [f"{i}. {r['rule']}" for i, r in enumerate(entry["rules"], 1)]
+    if detect_mode(litesuite_hint) == "litesuite":
+        lines.append(f"LiteSuite is running, so media goes through it (hard rule, the user 2026-11-25): {MEDIA_RULE}")
     prompts_dir, source = resolve_prompts_dir()
     doctrine = entry.get("doctrine") or TIER_FILES.get(key) or FALLBACK_TIER_FILE
     if prompts_dir is not None:
