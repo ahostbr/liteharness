@@ -45,6 +45,8 @@ import sys
 import time
 from pathlib import Path
 
+from .gitexe import git_cmd, git_env
+
 ESC = "\x1b"
 RESET = f"{ESC}[0m"
 BG_ORANGE = f"{ESC}[48;5;208m"
@@ -179,15 +181,15 @@ def git_branch(cwd: str | None) -> str:
     """Branch name, '*' if dirty. Silent when git is absent or this is not a repo."""
     try:
         head = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, timeout=2, cwd=cwd or None,
+            git_cmd("rev-parse", "--abbrev-ref", "HEAD"),
+            capture_output=True, text=True, timeout=2, cwd=cwd or None, env=git_env(),
         )
         if head.returncode != 0 or not head.stdout.strip():
             return ""
         branch = head.stdout.strip()
         dirty = subprocess.run(
-            ["git", "--no-optional-locks", "status", "--porcelain"],
-            capture_output=True, text=True, timeout=2, cwd=cwd or None,
+            git_cmd("--no-optional-locks", "status", "--porcelain"),
+            capture_output=True, text=True, timeout=2, cwd=cwd or None, env=git_env(),
         )
         if dirty.returncode == 0 and dirty.stdout.strip():
             branch += "*"

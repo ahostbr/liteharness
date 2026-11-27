@@ -17,6 +17,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from .gitexe import git_cmd, git_env
+
 
 def _wire_tier(presence: dict) -> str:
     """The seat's role in the word the desktop bridge knows (role-or-tier, old tier word)."""
@@ -176,8 +178,8 @@ def _project_root(cwd: Path) -> Path:
         return Path(env)
     try:
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        top = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True,
-                             text=True, timeout=3, creationflags=flags).stdout.strip()
+        top = subprocess.run(git_cmd("-C", str(cwd), "rev-parse", "--show-toplevel"), capture_output=True,
+                             text=True, timeout=3, creationflags=flags, env=git_env()).stdout.strip()
         if top and Path(top).is_dir():
             return Path(top)
     except Exception:

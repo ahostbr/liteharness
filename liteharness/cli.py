@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import inbox, config
 from . import roles as _roles
+from .gitexe import git_cmd, git_env
 
 
 def is_inside_litesuite() -> bool:
@@ -2501,8 +2502,8 @@ def cmd_record_pattern(
     git_summary = ""
     try:
         result = subprocess.run(
-            ["git", "diff", "--stat", "HEAD"],
-            capture_output=True, text=True, timeout=10,
+            git_cmd("diff", "--stat", "HEAD"),
+            capture_output=True, text=True, timeout=10, env=git_env(),
             cwd=project_root,
         )
         if result.returncode == 0 and result.stdout.strip():
@@ -3169,8 +3170,8 @@ def _handle_worktree(target_dir: str) -> str:
         branch_name = f"spawn-{int(time.time())}"
         worktree_path = worktree_base / branch_name
         subprocess.run(
-            ["git", "worktree", "add", "-b", branch_name, str(worktree_path)],
-            cwd=target_dir, check=True, capture_output=True, text=True,
+            git_cmd("worktree", "add", "-b", branch_name, str(worktree_path)),
+            cwd=target_dir, check=True, capture_output=True, text=True, env=git_env(),
         )
         print(f"  Created worktree: {worktree_path} (branch: {branch_name})")
         return str(worktree_path)
@@ -3240,12 +3241,12 @@ def _generate_bootstrap(
     # Git context
     try:
         branch = _sp.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=target_dir, text=True, timeout=5, stderr=_sp.DEVNULL,
+            git_cmd("rev-parse", "--abbrev-ref", "HEAD"),
+            cwd=target_dir, text=True, timeout=5, stderr=_sp.DEVNULL, env=git_env(),
         ).strip()
         commit = _sp.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=target_dir, text=True, timeout=5, stderr=_sp.DEVNULL,
+            git_cmd("rev-parse", "--short", "HEAD"),
+            cwd=target_dir, text=True, timeout=5, stderr=_sp.DEVNULL, env=git_env(),
         ).strip()
         lines.append(f"Git: {branch} @ {commit}")
     except Exception:
@@ -4626,8 +4627,9 @@ def cmd_spawn(
                     raise _owner.OwnerError("--memory must be an absolute existing directory")
                 _owner.memory_files(memory)
                 memory = memory.resolve()
-                repository = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                                            cwd=memory, capture_output=True, text=True, timeout=10)
+                repository = subprocess.run(git_cmd("rev-parse", "--show-toplevel"),
+                                            cwd=memory, capture_output=True, text=True, timeout=10,
+                                            env=git_env())
                 if repository.returncode != 0:
                     raise _owner.OwnerError("--memory must be inside a git repository; the handoff is a commit")
                 memory_dir = str(memory)

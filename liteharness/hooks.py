@@ -2807,7 +2807,8 @@ def create_worktree(hook_input: dict) -> int:
         return 1
 
     def git(*args: str, cwd: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+        from .gitexe import git_cmd, git_env
+        return subprocess.run(git_cmd("-C", cwd, *args), capture_output=True, text=True, env=git_env())
 
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(hook_input.get("name") or "")).strip("-.")
     if not name:

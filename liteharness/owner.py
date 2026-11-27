@@ -18,6 +18,8 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from .gitexe import git_cmd, git_env
+
 OWNER_FILES = ("SOUL.md", "DOMAIN.md", "NOW.md")
 MAX_TITLE = 64
 
@@ -164,7 +166,7 @@ def validate_now(text: str) -> list[str]:
 
 
 def _git(cwd: Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=text, timeout=120)
+    return subprocess.run(git_cmd(*args), cwd=cwd, capture_output=True, text=text, timeout=120, env=git_env())
 
 
 def _save_index_recovery(base: Path, entries: bytes, paths: bytes) -> Path:
@@ -186,8 +188,9 @@ def _save_index_recovery(base: Path, entries: bytes, paths: bytes) -> Path:
 
 def _restore_index(base: Path, recovery_path: Path) -> None:
     """Apply only the saved paths; never replace the entire index."""
-    result = subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=base,
-                            input=recovery_path.read_bytes(), capture_output=True, timeout=120)
+    result = subprocess.run(git_cmd("update-index", "-z", "--index-info"), cwd=base,
+                            input=recovery_path.read_bytes(), capture_output=True, timeout=120,
+                            env=git_env())
     if result.returncode != 0:
         raise OwnerError("could not restore the handoff index: " +
                          (result.stderr or result.stdout).decode("utf-8", errors="replace").strip())

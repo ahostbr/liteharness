@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from ... import roles
+from ...gitexe import git_env, git_exe
 from .base import BaseScanner
 
 logger = logging.getLogger(__name__)
@@ -41,13 +42,14 @@ class GitScanner(BaseScanner):
         try:
             result = subprocess.run(
                 [
-                    "git", "log",
+                    git_exe(), "log",
                     "--format=COMMIT:%H%n%(trailers:key=Agent-Name,key=Agent-ID,key=Agent-Role,key=Agent-Tier,key=Task-id,unfold=true,separator=%x00)%nEND_COMMIT",
                     "--stat",
                     "--max-count=500",
                     "--all",
                 ],
                 cwd=self.repo_path,
+                env=git_env(),
                 capture_output=True,
                 text=True,
                 timeout=30,

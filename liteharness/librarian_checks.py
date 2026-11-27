@@ -37,6 +37,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .gitexe import git_cmd, git_env
 from .cli import (
     _PATTERN_ATTESTATIONS_FILENAME,
     _effective_verified_map,
@@ -70,8 +71,9 @@ def _git_root_of(path: Path) -> Path | None:
 
 def _sha_exists(repo_root: Path, sha: str) -> bool:
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "cat-file", "-e", f"{sha}^{{commit}}"],
+        git_cmd("-C", str(repo_root), "cat-file", "-e", f"{sha}^{{commit}}"),
         capture_output=True,
+        env=git_env(),
         timeout=15,
     )
     return proc.returncode == 0

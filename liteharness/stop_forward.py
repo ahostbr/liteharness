@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import config, inbox
+from .gitexe import git_cmd, git_env
 
 #: `{enabled: bool, watch: {<seat-id>: [<orchestrator-id>, ...]}}`
 def config_path() -> Path:
@@ -358,8 +359,9 @@ def seat_name(seat_id: str) -> str:
 def current_branch(cwd: Optional[str] = None) -> Optional[str]:
     try:
         out = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            git_cmd("rev-parse", "--abbrev-ref", "HEAD"),
             cwd=cwd or os.getcwd(),
+            env=git_env(),
             capture_output=True,
             text=True,
             timeout=5,

@@ -4,6 +4,7 @@ It validates NOW.md against the template, commits NOW.md and DOMAIN.md (exact pa
 else) with an Agent-Role: owner trailer, then prints the two pointer lines for the compaction.
 """
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +35,11 @@ none
 ## Do NOT redo
 The audit of the widgets index (done, see DOMAIN.md)
 """
+
+
+def _git_verb(args):
+    """The git verb of an argv, whatever path argv[0] is (owner runs the real git binary, T1397-C)."""
+    return args[1] if len(args) > 1 and Path(str(args[0])).stem.lower() == "git" else None
 
 
 def _git(cwd, *args):
@@ -324,11 +330,11 @@ def test_failed_handoff_preserves_prior_index_and_newer_edits(repo, monkeypatch,
         run = owner.subprocess.run
 
         def fail_git(args, **kwargs):
-            if args[:2] == ["git", "add"]:
+            if _git_verb(args) == "add":
                 assert len(list((root / ".git").glob("handoff-index-*.recovery"))) == 1
-            if failure == "timeout" and args[:2] == ["git", "commit"]:
+            if failure == "timeout" and _git_verb(args) == "commit":
                 raise subprocess.TimeoutExpired(args, 120)
-            if failure == "partial-add" and args[:2] == ["git", "add"]:
+            if failure == "partial-add" and _git_verb(args) == "add":
                 run(["git", "add", "--", "NOW.md"], **kwargs)
                 return subprocess.CompletedProcess(args, 1, "", "partial add rejected")
             return run(args, **kwargs)
@@ -356,9 +362,9 @@ def test_failed_index_restoration_is_reported_without_claiming_success(repo, mon
     run = owner.subprocess.run
 
     def fail_git(args, **kwargs):
-        if args[:2] == ["git", "commit"]:
+        if _git_verb(args) == "commit":
             return subprocess.CompletedProcess(args, 1, "", "blocked commit")
-        if args[:2] == ["git", "update-index"]:
+        if _git_verb(args) == "update-index":
             return subprocess.CompletedProcess(args, 1, b"", b"blocked update-index")
         return run(args, **kwargs)
 
@@ -405,7 +411,7 @@ def test_index_recovery_preserves_non_ascii_paths_under_legacy_locale(repo, monk
         # Exercise the actual cp1252 codec independently of this host's UTF-8 mode.
         if kwargs.get("text") and not kwargs.get("encoding"):
             kwargs["encoding"] = "cp1252"
-        if restore_fails and args[:2] == ["git", "update-index"]:
+        if restore_fails and _git_verb(args) == "update-index":
             text = kwargs.get("text") or kwargs.get("encoding")
             return subprocess.CompletedProcess(args, 1, "" if text else b"",
                                                "blocked" if text else b"blocked")
@@ -469,12 +475,12 @@ def test_timeout_after_commit_reports_outcome_without_rewinding_staging(repo, mo
     committed_index = []
 
     def commit_then_timeout(args, **kwargs):
-        if args[:2] == ["git", "commit"]:
+        if _git_verb(args) == "commit":
             result = run(args, **kwargs)
             assert result.returncode == 0, result.stderr
             committed_index.append(_git(root, "ls-files", "--stage", "-z"))
             raise subprocess.TimeoutExpired(args, 120)
-        if committed_index and not head_readable and args[:2] == ["git", "rev-parse"]:
+        if committed_index and not head_readable and _git_verb(args) == "rev-parse":
             return subprocess.CompletedProcess(args, 128, "", "HEAD unavailable")
         return run(args, **kwargs)
 
