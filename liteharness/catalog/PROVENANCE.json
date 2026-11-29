@@ -19,11 +19,11 @@
     "hooks"
   ],
   "file_count": 417,
-  "hash": "fa0b63f9313a",
+  "hash": "5fd640514cac",
   "upstream_provenance_status": "historical: source_repo/source_commit/source_path/synced_at record the prior upstream baseline; this reconciled tree was not synced to that commit",
   "reconciliation": {
     "task_id": "T0335-H",
-    "package_version": "0.4.11",
+    "package_version": "0.4.12",
     "published_restoration_baseline": "fba17c7c40a83584283418c6499467a1a8805196",
     "initial_target_commit": "4e57b5f3e851446965f5798431d23f77005bd778",
     "method": "public-descendant; selected retirement revert, owned launch, startup lock, registration, sender checks, Theater and speech guidance; no wholesale tree sync",
@@ -494,7 +494,7 @@
       "skills/ls-youtube/evals/evals.json"
     ],
     "payload_file_count": 418,
-    "payload_sha256": "91668d0a47cf731d517f904e1f9b96fcfdd04517d4ce2525ca3defa5ce0c82d5",
+    "payload_sha256": "cb7794ef16bdbe9a63ab84e1394f94bdcb0fc16a1bff7a27d30ee6360109e3fb",
     "payload_hash_scope": "all projected catalog files including __init__.py; excludes only top-level PROVENANCE.json and runtime families",
     "candidate_commit_binding": "final immutable candidate commit recorded externally; no self-referential commit SHA",
     "artifact_verification": "pending separate wheel/sdist payload comparison; recalculated source stamp alone is not artifact proof",
