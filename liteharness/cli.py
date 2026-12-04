@@ -3649,6 +3649,8 @@ SPAWN_FLAGS: tuple[tuple[str, str, bool, str], ...] = (
     ("--thinking-level", "thinking_level", True, "LiteTUI thinking level for fresh spawn or resume override"),
     ("--start-server", "start_server", False, "fresh --cli litetui only: forward explicit server-start consent"),
     ("--model-path", "model_path", True, "fresh --cli litetui only: model/artifact path forwarded unchanged; F: is storage, never a load source"),
+    ("--server-mode", "server_mode", True, "fresh --cli litetui only: auto | connect | start, forwarded to LiteTUI (connect = use the server at --base-url, never spawn one)"),
+    ("--base-url", "base_url", True, "fresh --cli litetui only: explicit server URL forwarded to LiteTUI (never falls back to another endpoint)"),
     ("--takeover", "takeover", False, "fresh LiteTUI spawn only: take a name already in names.json (default: refused; resume it instead)"),
     ("--spawned-by", "spawned_by", True, "explicit requesting agent id (fresh or resumed spawn)"),
     ("--args", "additional_args", True, "extra arguments appended to the claude command"),
@@ -4236,6 +4238,7 @@ def _spawn_litetui_agent(
     owner_title: str | None = None, memory_dir: str | None = None,
     system_prompt_file: str | None = None,
     start_server: bool = False, model_path: str | None = None,
+    server_mode: str | None = None, base_url: str | None = None,
 ) -> None:
     """One LiteTUI launch owner; the bridge resolves/places but never governs."""
     from . import agent_names, fleet_policy
@@ -4325,6 +4328,10 @@ def _spawn_litetui_agent(
             launch["args"].append("--start-server")
         if model_path is not None:
             launch["args"].extend(["--model-path", model_path])
+        if server_mode is not None:
+            launch["args"].extend(["--server-mode", server_mode])
+        if base_url is not None:
+            launch["args"].extend(["--base-url", base_url])
         if owner_title:
             # LiteTUI owner mode creates its own identity from the memory folder.
             # Keep the resolver's agent id in env, not the mutually exclusive argv.
@@ -4574,6 +4581,8 @@ def cmd_spawn(
     system_prompt_file: str | None = None,
     start_server: bool = False,
     model_path: str | None = None,
+    server_mode: str | None = None,
+    base_url: str | None = None,
 ) -> None:
     """Spawn a new Claude Code session or resume a Claude Code or LiteTUI split.
 
@@ -4591,6 +4600,19 @@ def cmd_spawn(
             spawn_cli != "litetui" or resume_agent_id or resume_convo_id):
         print("SPAWN REFUSED: --start-server / --model-path require a fresh --cli litetui spawn. "
               "Nothing was spawned.")
+        sys.exit(2)
+    if (server_mode is not None or base_url is not None) and (
+            spawn_cli != "litetui" or resume_agent_id or resume_convo_id):
+        print("SPAWN REFUSED: --server-mode / --base-url require a fresh --cli litetui spawn. "
+              "Nothing was spawned.")
+        sys.exit(2)
+    if server_mode is not None and server_mode not in ("auto", "connect", "start"):
+        print("SPAWN REFUSED: --server-mode must be auto, connect or start. Nothing was spawned.")
+        sys.exit(2)
+    if start_server and server_mode not in (None, "start"):
+        # LiteTUI treats --start-server and --server-mode as mutually exclusive.
+        print("SPAWN REFUSED: --start-server conflicts with --server-mode "
+              f"{server_mode}. Nothing was spawned.")
         sys.exit(2)
     if model_path is not None:
         import ntpath
@@ -4715,7 +4737,8 @@ def cmd_spawn(
                              spawned_by=spawned_by, takeover=takeover,
                              owner_title=owner_title, memory_dir=memory_dir,
                              system_prompt_file=system_prompt_file,
-                             start_server=start_server, model_path=model_path)
+                             start_server=start_server, model_path=model_path,
+                             server_mode=server_mode, base_url=base_url)
         return
 
     if resume_agent_id or resume_convo_id:

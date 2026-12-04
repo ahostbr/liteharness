@@ -96,6 +96,61 @@ def test_server_flags_do_not_silently_disappear_on_resume(capsys, resume, option
     assert "require a fresh --cli litetui spawn" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("route", ["--split", "--pty"])
+def test_connect_mode_and_base_url_are_forwarded(monkeypatch, tmp_path, route):
+    """A seat pointed at an already-running llama-server must not fall back to auto (which starts the router)."""
+    launches = []
+
+    def capture(launch):
+        launches.append(launch)
+        return {"error": "grid_full"}
+
+    def bridge(method, path, body):
+        if (method, path) == ("POST", "/harness/spawn/resolve"):
+            return {"ok": True, "agentId": "11111111-1111-4111-8111-111111111111",
+                    "liteTuiDataRoot": str(tmp_path), "request": {
+                        "shell": "litetui", "args": [], "env": {},
+                        "harnessAgentId": "11111111-1111-4111-8111-111111111111"}}
+        assert (method, path) == ("POST", "/pty/create")
+        return capture(body)
+
+    monkeypatch.setattr(cli, "_bridge_request", bridge)
+    monkeypatch.setattr(cli, "_place_split", lambda *a, **kw: capture(kw["launch"]))
+    kwargs = cli._parse_spawn_args([
+        "--cli", "litetui", route, "--name", "ConnectSeat", "--tier", "builder",
+        "--cwd", str(tmp_path), "--spawned-by", "test-caller", "--backend", "llamacpp",
+        "--model", "fixture-model", "--thinking-level", "high",
+        "--server-mode", "connect", "--base-url", "http://127.0.0.1:8181",
+    ])
+    with pytest.raises(SystemExit):
+        cli.cmd_spawn(**kwargs)
+    args = launches[0]["args"]
+    assert args[args.index("--server-mode") + 1] == "connect"
+    assert args[args.index("--base-url") + 1] == "http://127.0.0.1:8181"
+    assert "--start-server" not in args
+
+
+@pytest.mark.parametrize("option", [{"server_mode": "connect"}, {"base_url": "http://127.0.0.1:8181"}])
+def test_connect_flags_refuse_other_clis_and_resume(capsys, option):
+    for extra in ({"spawn_cli": "claude"}, {"spawn_cli": "litetui", "resume_agent_id": "Seat"}):
+        with pytest.raises(SystemExit) as exc:
+            cli.cmd_spawn(**extra, **option)
+        assert exc.value.code == 2
+        assert "--server-mode / --base-url require a fresh --cli litetui spawn" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("option,needle", [
+    ({"server_mode": "sometimes"}, "must be auto, connect or start"),
+    ({"server_mode": "connect", "start_server": True}, "conflicts with --server-mode connect"),
+])
+def test_bad_server_mode_refused_before_resolution(capsys, option, needle):
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_spawn(spawn_cli="litetui", backend="llamacpp", **option)
+    assert exc.value.code == 2
+    text = capsys.readouterr().out
+    assert needle in text and "Nothing was spawned" in text
+
+
 def test_help_documents_fresh_server_flags(capsys):
     with pytest.raises(SystemExit) as exc:
         cli._parse_spawn_args(["--help"])
