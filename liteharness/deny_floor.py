@@ -1033,6 +1033,24 @@ def _pathspec(word: str, base: Path) -> str | None:
     return str(folder / rest)
 
 
+#: `$name = @'<newline>...<newline>'@`: a LITERAL here-string assigned to a plain variable.
+_HERE_ASSIGNMENT = re.compile(r"\$[A-Za-z_]\w*[ \t]*=[ \t]*@'[ \t]*\r?\n.*\r?\n'@", re.DOTALL)
+
+
+def _literal_here_assignment(command: str, word) -> bool:
+    """Is this PowerShell head word exactly a single-quoted here-string assigned to a
+    variable? Its body is data (no expansion), so CALL_PATH (E) does not read the
+    text as a .NET call's quoted path; a brief that merely NAMES jobs.json is not a
+    write of it (test_readonly_compound_shell, 66956315). Expandable `@"..."@` bodies
+    and the smart-quote / bare-CR spellings _literal_here_data fails closed on stay
+    scanned. Writes elsewhere in the command, and every other recognition, still see
+    the whole command."""
+    raw = command[word[1]:word[2]] if len(word) > 2 and word[2] > word[1] else ""
+    if any(q in raw for q in "‘’‚‛") or re.search(r"\r(?!\n)", raw):
+        return False
+    return bool(_HERE_ASSIGNMENT.fullmatch(raw))
+
+
 def jobs_write_target(command, workspace, home=None, *, shell=None,
                       name: str = _JOBS_NAME, under: str | None = None,
                       more: frozenset = frozenset()) -> Path | None:
@@ -1084,7 +1102,8 @@ def _jobs_write_target(command, workspace, home, shell, name, under, more) -> Pa
                     elif word.startswith("-C") and len(word) > 2:
                         target_base = _resolve(word[2:], target_base, home, streams=streams)
             scan = list(enumerate(args))
-            if CALL_PATH in more and re.search(r"[\\/]", words[0]):
+            if (CALL_PATH in more and re.search(r"[\\/]", words[0])
+                    and not (dialect == "powershell" and _literal_here_assignment(command, part["words"][0]))):
                 # E: `(` ends a segment, so a .NET call's quoted path is the HEAD word of its own.
                 scan.insert(0, (None, words[0]))
             # A command behind a wrapper head (`env cp ...`, `timeout 20 cp ...`), for A and H.
