@@ -1,12 +1,12 @@
 ---
 name: ls-youtube
 description: Use when the user wants anything pulled off a YouTube video — the transcript/subtitles/captions, the video file itself, or frames extracted from it with ffmpeg. Triggers on 'get transcript', 'grab transcript', 'youtube transcript', 'transcribe this video', 'get subtitles', 'download this youtube video', 'grab this video', 'save this video', 'extract frames', 'get frames from this video', 'screenshot every N seconds', or when a YouTube URL is shared with a request for its text, its video, or its stills.
-allowed-tools: Bash(powershell.exe:*), Bash(yt-dlp:*), Bash(ffmpeg:*)
+allowed-tools: Bash(python:*), Bash(lst:*), Bash(powershell.exe:*), Bash(yt-dlp:*), Bash(ffmpeg:*)
 ---
 
 # YouTube Grabber — video, transcript, frames
 
-Pull a YouTube video down, get its transcript, and cut it into frames — one script, one folder per video. Caption retrieval does **not** require LiteSuite running or installed: yt-dlp is tried first, then the standalone Python `youtube-transcript-api` package if the subtitle route fails or returns no usable file. **Audio transcription is opt-in and off by default:** only with `-Whisper`, and only after both caption routes fail, is original-language audio downloaded and transcribed using an **already-running** whisper.cpp server on `127.0.0.1:8080` (LiteSuite's Whisper). The script never starts a server or loads/downloads a model. If LiteSuite is installed, transcripts are also saved to LiteSuite's YouTube database so they appear in the YouTube panel.
+Pull a YouTube video down, get its transcript, and cut it into frames — one folder per video. **Transcripts come from LiteSuite's headless browser by default** (`Get-Transcript-LiteSuite.py`, step 2), because YouTube's bot check now blocks yt-dlp. When LiteSuite is not running, `Get-YouTube.ps1` is the fallback: yt-dlp is tried first, then the standalone Python `youtube-transcript-api` package if the subtitle route fails or returns no usable file. **Audio transcription is opt-in and off by default:** only with `-Whisper`, and only after both caption routes fail, is original-language audio downloaded and transcribed using an **already-running** whisper.cpp server on `127.0.0.1:8080` (LiteSuite's Whisper). The script never starts a server or loads/downloads a model. If LiteSuite is installed, transcripts are also saved to LiteSuite's YouTube database so they appear in the YouTube panel.
 
 **By default, you (the agent) summarize the transcript for the user.** The full transcript goes to a file; paste it only when the user asks for it.
 
@@ -24,10 +24,17 @@ Pull a YouTube video down, get its transcript, and cut it into frames — one sc
 
 1. **Parse the input**: Extract the YouTube URL from `$ARGUMENTS`. Note which artefacts the user asked for, and any output path.
 
-2. **Run the script: TRANSCRIPT ONLY is the default** (Ryan 2026-11-21: *"update /liteharness:ls-youtube so that it defaults to transcript only"*). Pass `-NoVideo -NoFrames` unless the user explicitly asked for the video file or for frames:
+2. **Transcript: LiteSuite's headless browser is the DEFAULT route** (Ryan 2026-12-14: *"make that the default path for the skill, youtube killed yt-dlp"*). YouTube now answers yt-dlp and youtube-transcript-api with "Sign in to confirm you're not a bot"; a real browser page still opens the video's own "Show transcript" panel. The helper opens a **headless** LiteSuite browser session (never a visible tab, never focused), reads title/channel/length/caption tracks, clicks "Show transcript", reads every segment with its timestamp, destroys the session and writes `<MediaRoot>/<video_id>/transcript.md` plus stdout:
 
    ```bash
-   # the default: transcript only, nothing downloaded but captions
+   # the default: transcript only, through LiteSuite's headless browser
+   python "${CLAUDE_SKILL_DIR}/Get-Transcript-LiteSuite.py" "VIDEO_URL"
+   ```
+
+   Exit 0 = written. Exit 3 = the page has no transcript panel (or it never filled); say so, and offer `-Whisper` below. Exit 4 = LiteSuite's browser is unreachable or has no headless mode: **then** fall back to the old script, transcript only (Ryan 2026-11-21: *"update /liteharness:ls-youtube so that it defaults to transcript only"*):
+
+   ```bash
+   # fallback when LiteSuite is down: yt-dlp, then youtube-transcript-api (both often bot-blocked now)
    powershell.exe -ExecutionPolicy Bypass -File "${CLAUDE_SKILL_DIR}/Get-YouTube.ps1" -Url "VIDEO_URL" -NoVideo -NoFrames
    ```
 
