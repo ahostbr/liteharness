@@ -55,6 +55,14 @@ def data_root(resolution: dict | None = None) -> Path:
     return root
 
 
+def refusal_file(agent_id: str) -> Path:
+    """Where a seat that refuses to start leaves its reason (T1475).
+
+    Its terminal closes with its process, so the error it prints cannot be read back."""
+    from . import config
+    return config.get_root() / 'launch-refusals' / f'{valid_id(agent_id)}.txt'
+
+
 def request(resolution: dict, *, root: Path, name: str, agent_id: str,
             backend: str, model: str, thinking_level: str,
             fresh: bool = False, conversation_id: str | None = None,
@@ -144,5 +152,8 @@ def request(resolution: dict, *, root: Path, name: str, agent_id: str,
     launch['env']['LITETUI_DATA_ROOT'] = str(root)
     launch['env']['LITEHARNESS_AGENT_ID'] = agent_id
     launch['env']['LITEHARNESS_NAME'] = name
+    refusal = refusal_file(agent_id)
+    refusal.unlink(missing_ok=True)  # an earlier launch's reason is not this one's
+    launch['env']['LITETUI_LAUNCH_REFUSAL_FILE'] = str(refusal)
     launch['harnessAgentId'] = agent_id
     return launch

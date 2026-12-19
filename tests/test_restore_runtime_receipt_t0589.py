@@ -152,3 +152,11 @@ def test_CONTROL_live_exact_runtime_and_matching_policy_can_succeed(world, capsy
     assert row['canvas_session_id'] == SESSION
     assert state['child'] is not None
     assert not [call for call in state['calls'] if call[0] == 'DELETE']
+
+
+def test_an_owned_resume_whose_seat_exits_says_what_the_seat_said(world, capsys, monkeypatch):
+    """T1475: the same refusal that a fresh launch reports, on the resume route."""
+    monkeypatch.setattr(cli, '_place_split', lambda *a, **kw: {
+        'ok': False, 'exited': True, 'error': 'the seat refused to start and exited: the home is in use'})
+    assert launch(world, 'owned-resume') != 0
+    assert 'the home is in use' in capsys.readouterr().out

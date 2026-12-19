@@ -21,7 +21,7 @@ def no_launch(monkeypatch, tmp_path):
 @pytest.mark.parametrize("options", [
     [],
     ["--start-server"],
-    ["--model-path", r"C:\Models With Spaces\artifact.json"],
+    ["--server-mode", "start", "--model-path", r"C:\Models With Spaces\artifact.json"],
     ["--start-server", "--model-path", r"D:\Models With Spaces\artifact.json"],
     ["--start-server", "--model-path", "E:/models/../Models With Spaces/artifact.json"],
 ])
