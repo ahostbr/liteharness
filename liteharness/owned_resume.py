@@ -163,6 +163,8 @@ def spawn(*, value: str | None, conversation_id: str | None, pane: str | None,
     launched_at = datetime.now(timezone.utc)
     result = (recovered_destination.place(launch) if recovery_scope is not None
               else cli._place_split(pane, caller, direction, cwd=cwd, launch=launch))
+    if isinstance(result, dict) and result.get('exited'):
+        raise StoreError(result['error'])
     if not isinstance(result, dict) or not result.get('newSessionId') or result.get('error') or result.get('ok') is False:
         raise StoreError('Owned seat creation refused or uncertain; inspect sessions')
     # Preserve the existing fleet verification/cleanup contract on owned resumes.

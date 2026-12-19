@@ -263,7 +263,11 @@ def _place_split(pane: str | None, agent_id: str, direction: str | None,
         target = session_pane(panes, session)
         if target:
             return {**result, "newSessionId": session, "paneId": target, "newPane": True}
+        if launch is not None and (refusal := _launch_refusal(launch.get("harnessAgentId"))):
+            return {"ok": False, "exited": True, "error": refusal, "session_id": session}
         time.sleep(0.1)
+    if launch is not None and _native_session_gone(session):
+        return {"ok": False, "exited": True, "error": _exited_without_reason(session), "session_id": session}
     running = "the seat may be running; " if launch is not None else ""
     return {"ok": False, "error": f"pane for created session {session} is not visible; "
             f"{running}check GET /pty/orphans. Creation was not retried", "session_id": session}
@@ -3496,6 +3500,32 @@ def _registered_since(agent_id: str, since: datetime) -> bool:
 
 
 OWNED_RUNTIME_WAIT_SECONDS = 90.0
+#: How long a new session must be missing from the host's list before its seat counts as exited.
+SEAT_GONE_SECONDS = 2.0
+
+
+def _launch_refusal(agent_id: str) -> str | None:
+    """The seat's own error when it refused to start, else None (T1475)."""
+    from . import owned_launch
+    try:
+        reason = owned_launch.refusal_file(agent_id).read_text(encoding='utf-8', errors='replace').strip()
+    except (OSError, ValueError):
+        return None
+    return f'the seat refused to start and exited: {reason}' if reason else None
+
+
+def _native_session_gone(session_id: str) -> bool:
+    """True only when the host gave a readable session list that lacks this session."""
+    response = _bridge_request('GET', '/pty/list')
+    sessions = response.get('sessions') if isinstance(response, dict) else None
+    if not isinstance(sessions, list) or response.get('error') or response.get('ok') is False:
+        return False
+    return not any(isinstance(row, dict) and row.get('id') == session_id for row in sessions)
+
+
+def _exited_without_reason(session_id: str) -> str:
+    return (f'the seat exited before it registered: session {session_id} is gone, its terminal closed with it, '
+            'and it left no reason. Run the same launch by hand in a terminal to read its error')
 
 
 def _owned_runtime_owner_live(agent_id: str, row: dict) -> bool:
@@ -3527,7 +3557,10 @@ def _owned_runtime_receipt(agent_id: str, session_id: str, since: datetime) -> s
         # with exact native process ancestry below; never replace a wrong link.
         unlinked = False
         if not records:
-            row = json.loads((config.get_root() / 'agents' / f'{agent_id}.json').read_text(encoding='utf-8'))
+            own = config.get_root() / 'agents' / f'{agent_id}.json'
+            if not own.is_file():
+                return 'The seat has not registered'
+            row = json.loads(own.read_text(encoding='utf-8'))
             if row.get('agent_id') == agent_id and not row.get('canvas_session_id'):
                 records = [(agent_id, row)]
                 unlinked = True
@@ -3571,10 +3604,22 @@ def _owned_runtime_receipt(agent_id: str, session_id: str, since: datetime) -> s
 
 def _wait_owned_runtime(agent_id: str, session_id: str, since: datetime) -> str | None:
     deadline = time.monotonic() + OWNED_RUNTIME_WAIT_SECONDS
+    gone_since = None
     while True:
         why = _owned_runtime_receipt(agent_id, session_id, since)
         if why is None:
             return None
+        # A seat that has exited will never register, and the host closes its terminal with it:
+        # say what it said, now, instead of waiting out the deadline (T1475).
+        refusal = _launch_refusal(agent_id)
+        if refusal:
+            return refusal
+        if not _native_session_gone(session_id):
+            gone_since = None
+        elif gone_since is None:
+            gone_since = time.monotonic()
+        elif time.monotonic() - gone_since >= SEAT_GONE_SECONDS:
+            return _exited_without_reason(session_id)
         if time.monotonic() >= deadline:
             return f'Owned runtime unverified for exact session {session_id}: {why}; inspect, do not relaunch'
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
@@ -3648,7 +3693,7 @@ SPAWN_FLAGS: tuple[tuple[str, str, bool, str], ...] = (
     ("--backend", "backend", True, "LiteTUI backend for fresh spawn or resume override"),
     ("--thinking-level", "thinking_level", True, "LiteTUI thinking level for fresh spawn or resume override"),
     ("--start-server", "start_server", False, "fresh --cli litetui only: forward explicit server-start consent"),
-    ("--model-path", "model_path", True, "fresh --cli litetui only: model/artifact path forwarded unchanged; F: is storage, never a load source"),
+    ("--model-path", "model_path", True, "fresh --cli litetui only: model/artifact path forwarded unchanged; engine backends also need --start-server; F: is storage, never a load source"),
     ("--server-mode", "server_mode", True, "fresh --cli litetui only: auto | connect | start, forwarded to LiteTUI (connect = use the server at --base-url, never spawn one)"),
     ("--base-url", "base_url", True, "fresh --cli litetui only: explicit server URL forwarded to LiteTUI (never falls back to another endpoint)"),
     ("--takeover", "takeover", False, "fresh LiteTUI spawn only: take a name already in names.json (default: refused; resume it instead)"),
@@ -4363,7 +4408,9 @@ def _spawn_litetui_agent(
               "Bridge returned a malformed creation response.")
         sys.exit(2)
     if created.get("error") or created.get("ok") is False:
-        if split_mode and created.get("error") == "grid_full":
+        if created.get("exited"):
+            print(f"SPAWN REFUSED: {created['error']}")
+        elif split_mode and created.get("error") == "grid_full":
             print(f"SPAWN REFUSED: {created.get('message') or created['error']}")
         else:
             print(f"SPAWN REFUSED: {created.get('message') or created.get('error')}; "
@@ -4619,6 +4666,14 @@ def cmd_spawn(
         # Windows drive syntax must be checked even when the harness runs on POSIX.
         if ntpath.splitdrive(model_path)[0].lower() in ("f:", "\\\\?\\f:", "\\\\.\\f:"):
             print("SPAWN REFUSED: --model-path on F: is storage, never a load source. Nothing was spawned.")
+            sys.exit(2)
+        # LiteTUI's own rule (launch_options.overrides): these engines take a path only for the
+        # server it is told to start. Without that it exits before it registers (T1475).
+        if (backend in ("ninfer", "strata", "xolotl", "basalt")
+                and not start_server and server_mode != "start"):
+            print(f"SPAWN REFUSED: --model-path for {backend} also needs --start-server, which loads the model "
+                  "now. To choose the model without starting it, drop --model-path and pass --model <name>. "
+                  "Nothing was spawned.")
             sys.exit(2)
     if system_prompt_file is not None and (spawn_cli == "codex" or
             (not resume_agent_id and (spawn_cli != "litetui" or resume_convo_id))):
