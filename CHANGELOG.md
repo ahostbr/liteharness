@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.13] — 2026-12-18
+
+Three changes since 0.4.12. None has been checked end to end by the maintainer.
+
+### Fixed
+- The deny floor treats a literal here-string assigned to a variable as data, not a
+  call path (952ddc7). Ryan 2026-12-08: "Fix guard: ignore text" — a quoted or
+  here-string mention of jobs.json is not a write; real writes stay refused. Under
+  PowerShell the whole `$x = @'...'@` assignment is ONE head word, and the call-path
+  scan read a head word containing a slash as a .NET call's quoted path, so the brief's
+  text read as a write. Under the powershell dialect only, a head word that is exactly
+  a literal here-assignment is skipped; expandable `@"..."@` bodies and the
+  smart-quote/bare-CR spellings still fail closed as before.
+
+### Added
+- The `ls-youtube` skill's default transcript route is now LiteSuite's own headless
+  browser. YouTube answers yt-dlp and youtube-transcript-api with "Sign in to confirm
+  you're not a bot", so the old default failed every time. Ryan 2026-12-14: "make that
+  the default path for the skill, youtube killed yt-dlp basically its all over the news".
+  The new `Get-Transcript-LiteSuite.py` opens a headless LiteSuite browser session
+  (refuses a visible tab), reads title/channel/length/caption tracks from
+  `ytInitialPlayerResponse`, clicks the page's own "Show transcript" button, waits until
+  the segment count is stable, reads every segment with its timestamp, destroys the
+  session and writes `<MediaRoot>/<id>/transcript.md` plus stdout. Exit 3 = no panel,
+  exit 4 = LiteSuite browser unreachable — which is when `SKILL.md` falls back to
+  `Get-YouTube.ps1` (kept unchanged for video/frames/Whisper).
+- `liteharness spawn` forwards `--server-mode` and `--base-url` to fresh LiteTUI seats
+  (T0654), so a seat spawned by an agent can be pointed at the same engine backend as
+  its parent instead of defaulting.
+
 ## [0.4.12] — 2026-11-28
 
 Four changes since 0.4.11. None has been checked end to end by the maintainer.
