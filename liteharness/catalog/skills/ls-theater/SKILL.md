@@ -11,7 +11,8 @@ Distinct pages get distinct tabs; reopening reuses the exact tab and opens no se
 Only explicit `newPane` opts out of this shared-pane default. Whatever the human answers
 on the page comes straight back to **you**, the agent that opened it.
 
-**Quick yes/no or pick-one question? Use `AskUserQuestion` instead.** Theater is for anything
+**Quick yes/no or pick-one question? Use `AskUserQuestion` instead**, or `ask decide` when the
+human may answer later: it waits in their queue and you keep working. Theater is for anything
 visual, anything with several questions, and anything with uploads.
 
 ## The loop
@@ -53,6 +54,10 @@ working directory, not yours, so without it the page lands under LiteSuite's.
 | Action     | Arguments                              | Does                                                                                   |
 | ---------- | -------------------------------------- | -------------------------------------------------------------------------------------- |
 | `open`     | `pageId`, `title`, `source?`, `projectDir?`, `newPane?` | compile and show a tab in the marked browser pane for this workspace/thread; distinct pages get distinct tabs; same `pageId` → reuse the exact tab, no second pane; only explicit `newPane` opts out |
+| `decide`   | `title`, `text`, `options`, `projectDir?` | no page: one question with 2 to 4 buttons in the human's queue                      |
+| `look`     | `title`, `path` or `url`, `text?`, `projectDir?` | no page: a finished film, picture or address to see; opens no tab               |
+| `done`     | `pageId`, `projectDir?`                | you acted on an answer                                                                 |
+| `withdraw` | `pageId`, `why?`, `projectDir?`        | your question no longer matters; it leaves the human's queue                           |
 | `question` | `pageId`, `questionId`, `wait?`, `timeout?`, `projectDir?` | the answer so far; `wait=true` blocks until it is answered (default 1800 s)      |
 | `media`    | `path` or `url`, `title?`              | show an image, video or audio file                                                     |
 | `status`   | `pageId`, `projectDir?`                | title, owner, revision, which questions are answered                                   |
@@ -60,6 +65,28 @@ working directory, not yours, so without it the page lands under LiteSuite's.
 
 Use `wait=true` only when you have nothing else to do until the human answers. Otherwise keep
 working: the ANSWER message will interrupt you.
+
+### The human's queue: decide, look, done, withdraw
+
+The Work Queue panel shows the human everything that waits for them: your pages, and what you put
+in with `decide` and `look`. Keep your part of it true.
+
+```json
+{ "action": "decide", "title": "Remove the old export?", "text": "Nobody has used it since May.",
+  "options": [{ "label": "Keep it", "does": "Nothing changes." },
+              { "label": "Remove it", "does": "The button goes. Saved exports stay." }] }
+```
+
+- **`decide`**: `does` says in plain words what the click leads to. Your recommendation goes
+  first, because the first button is the gold one; never put something first that cannot be
+  undone. The click reaches you as one ANSWER message.
+- **`look`**: for something finished. The human opens it when they want to.
+- **`done`**: call it when you have ACTED on an answer, a page's or a `decide`'s. Until then the
+  human sees it as answered but not acted on.
+- **`withdraw`**: take back a question that no longer matters. The page and its answers stay, and
+  opening the page again puts it back.
+
+`decide` and `look` reply with the `pageId` that `done` and `withdraw` need.
 
 ## Writing a page
 
