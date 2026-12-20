@@ -23,7 +23,7 @@ you write page.tsx  ->  ask open  ->  a tab in the marked browser pane shows it
                           the human answers   v
                         session.json (+ uploads/)  ->  an ANSWER message in YOUR inbox
                                               |
-you read the answer, edit page.tsx  ->  the exact open tab reloads itself
+you read the answer, edit page.tsx  ->  the tab says "This page has an update"
 ```
 
 1. **Write the page** at `<cwd>/.litesuite/theater/<pageId>/page.tsx`, or pass it as `source`.
@@ -31,13 +31,14 @@ you read the answer, edit page.tsx  ->  the exact open tab reloads itself
    or `lst run ask action=open …`). `theater` is a one-release compatibility alias;
    migrate to `ask` before the next release after T1150. By default, pages open as tabs
    of one marked browser pane per workspace/thread: distinct pages get distinct tabs.
-   Calling `open` again for the same `pageId` reuses and reloads the exact tab and opens
+   Calling `open` again for the same `pageId` goes to the exact tab and opens
    no second pane. Only explicit `newPane` opts out of the shared-pane default.
 3. **Answers arrive in your inbox**, one ANSWER message per changed answer, through the inbox
    watcher you already run. **You arm nothing.** The exception is below: if `open` says
    `NO INBOX REACHABLE`, arm the Monitor it printed.
-4. **Rewrite the page so the human can see the answer landed.** Editing any file in the page
-   folder reloads its exact open tab; you do not tell them to refresh.
+4. **Rewrite the page so the human can see the answer landed.** An open page never reloads by
+   itself, because the human may be typing in it: after an edit or another `open` it shows
+   "This page has an update" with a Refresh button, and they press it when they are ready.
 
 Who gets the answers: the agent whose id LiteSuite finds in the tool's environment, and never
 an id you type. A leader's page answers the leader; a worker's page answers the worker. The pane
