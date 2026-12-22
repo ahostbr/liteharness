@@ -321,9 +321,9 @@ Built-in team configurations. Templates marked with **[prompt-pack]** load rich 
 
 | Short Name | Model ID                  |
 | ---------- | ------------------------- |
-| Opus       | claude-opus-4-8           |
-| Sonnet     | claude-sonnet-4-6         |
-| Haiku      | claude-haiku-4-5-20251001 |
+| Opus       | claude-opus-5-6           |
+| Sonnet     | claude-sonnet-5-6         |
+| Haiku      | claude-haiku-5-5 |
 
 Default to Sonnet. Use Opus for architecture/complex reasoning. Use Haiku for simple read-only tasks.
 

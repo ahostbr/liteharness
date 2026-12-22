@@ -145,7 +145,7 @@ under the repo); any other path is refused. A tier seat is never an `Agent()` ca
 Use the fleet launcher for tier seats (PowerShell; replace the task/name/brief/worktree placeholders):
 
 ```powershell
-liteharness spawn --split --cli claude --tier scout --model 'claude-sonnet-5-5[1m]' --cwd '<absolute-owned-worktree>' --name '<fresh-task-seat>' --cognitive feynman --prompt 'I am here to <purpose>. Task-id: <card>. Read-only scout: <brief>'
+liteharness spawn --split --cli claude --tier scout --model 'claude-sonnet-5-6[1m]' --cwd '<absolute-owned-worktree>' --name '<fresh-task-seat>' --cognitive feynman --prompt 'I am here to <purpose>. Task-id: <card>. Read-only scout: <brief>'
 ```
 
 Scouts and critics use Sonnet 5.5 (`--tier scout` or `--tier critic`);

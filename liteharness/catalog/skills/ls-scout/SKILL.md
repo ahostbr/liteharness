@@ -11,7 +11,7 @@ description: >
 
 # Scout — Sonnet 5 Research Agent
 
-Dispatch a **Sonnet 5 sub-agent** for research and exploration tasks instead of doing them yourself. Sonnet 5 (`claude-sonnet-5`, released 2026-06-30) delivers near-Opus-4.8 research and synthesis quality at a fraction of the cost, drawing from a separate usage pool — offload grunt work and light analysis there, and keep Opus for the decisions.
+Dispatch a **Sonnet 5 sub-agent** for research and exploration tasks instead of doing them yourself. Sonnet (the `sonnet` alias, today `claude-sonnet-5-6`) delivers strong research and synthesis quality at a fraction of the cost, drawing from a separate usage pool — offload grunt work and light analysis there, and keep Opus for the decisions.
 
 ## When to Use (Proactive)
 
@@ -36,7 +36,7 @@ Default to spawning a Scout instead of doing these yourself:
 ```
 Agent(
   name: "scout",
-  model: "claude-sonnet-5",
+  model: "sonnet",
   subagent_type: "Explore",
   prompt: "<clear research question with enough context to act on>"
 )

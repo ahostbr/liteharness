@@ -46,17 +46,17 @@ Read the file `.claude/consult-config.json` to get the model panel configuration
   },
   "models": {
     "cc-haiku": {
-      "id": "claude-haiku-4-5",
+      "id": "claude-haiku-5-5",
       "name": "Claude Haiku 4.5 (CLI)",
       "provider": "claude-cli"
     },
     "cc-sonnet": {
-      "id": "claude-sonnet-4-6",
+      "id": "claude-sonnet-5-6",
       "name": "Claude Sonnet 4.6 (CLI)",
       "provider": "claude-cli"
     },
     "cc-opus": {
-      "id": "claude-opus-4-8",
+      "id": "claude-opus-5-6",
       "name": "Claude Opus 4.8 (CLI)",
       "provider": "claude-cli"
     },
