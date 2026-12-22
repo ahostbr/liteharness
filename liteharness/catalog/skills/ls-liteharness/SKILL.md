@@ -19,9 +19,9 @@ This ensures continuity across compactions. The task list is the source of truth
 
 ## Session Startup (MANDATORY)
 
-Every agent MUST register on activation. Choose the inbox monitor path for the current surface:
+Claude Code seats are registered by the SessionStart hook; register by hand only when its text says so. Other CLIs register on activation. Choose the inbox monitor path for the current surface:
 
-1. **Claude Code / terminal agents: start the Monitor inbox watcher:**
+1. **Claude Code: nothing to start; the plugin (1.0.28 or newer) runs `watch-auto` itself. Only if no plugin watcher runs, start this Monitor (it ends after 30 minutes, then start it again):**
    ```
    Monitor({ description: "LiteHarness inbox", persistent: true, timeout_ms: 3600000, command: "python -m liteharness.hooks watch --agent-id <YOUR-AGENT-ID>" })
    ```

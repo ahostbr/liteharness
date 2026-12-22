@@ -1797,7 +1797,7 @@ def register_presence() -> None:
     # (2026-08-07, caught by the PrimeWire proof spawn; the proof worked).
     _watch_py = sys.executable.replace("\\", "/")
     if has_authoritative_id:
-        watch_step = f"""  WATCH YOUR INBOX — Claude Code/terminal agents call the Monitor tool NOW:
+        watch_step = f"""  INBOX: the liteharness plugin (1.0.28 or newer) already runs your watcher (watch-auto). Start this Monitor ONLY if no plugin watcher runs; it ends after 30 minutes and must then be started again:
     Monitor({{ description: "LiteHarness inbox", persistent: true, timeout_ms: 3600000, command: "'{_watch_py}' -m liteharness.hooks watch --agent-id {agent_id} --model '{model}' --tier {tier}" }})
     Codex Desktop uses manual_liteharness.py start/check/codex-monitor instead — never
     run this watch consumer for a Codex agent id."""
@@ -1973,7 +1973,7 @@ def register_presence() -> None:
   REPORT IN. {report_in}
     Say you are online and what you were spawned to do. Never begin work unannounced.
 
-  STEP 1: For Claude Code/terminal agents, start your inbox watcher IMMEDIATELY by calling the Monitor tool:
+  STEP 1: The liteharness plugin (1.0.28 or newer) already runs your inbox watcher. Only if it does not, call the Monitor tool (it ends after 30 minutes; start it again then):
     Monitor({{ description: "LiteHarness inbox", persistent: true, timeout_ms: 3600000, command: "python -m liteharness.hooks watch --agent-id {agent_id}" }})
 
   This gives you live push notifications when other agents message you.
