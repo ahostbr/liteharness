@@ -29,7 +29,7 @@ Read the user's request. Determine if they need an **image** or a **video**:
 
 ## Step 2: Gather Parameters (MANDATORY)
 
-**CRITICAL: You MUST call the AskUserQuestion tool IMMEDIATELY as your FIRST action.** Do NOT respond with plain text. Do NOT ask questions via normal chat. Do NOT skip this step. Do NOT generate anything until AskUserQuestion has been answered.
+**If the request or brief leaves the subject, style or format open, ask with AskUserQuestion before generating; if the user's own rules name another way to ask, use that way, here and in the sections below. If the request already says what is wanted, generate.**
 
 **The ONLY exception:** If the user's message explicitly provides ALL required parameters, skip straight to Step 3.
 
