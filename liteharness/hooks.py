@@ -3528,6 +3528,20 @@ def _prune_compact_backups(target_dir, session_short: str, just_written) -> None
             pass  # a locked or vanished file is not worth failing a compaction
 
 
+def _own_backup_hook() -> bool:
+    """True when the user's own settings already run a compact_backup.py before a compaction.
+
+    Both hooks then copied the same transcript within seconds (22 December 2026: 778 MB twice, beside a
+    build, and the machine stood still). The user's own hook is the one that goes on.
+    """
+    try:
+        settings = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        groups = settings.get("hooks", {}).get("PreCompact", [])
+        return any("compact_backup.py" in h.get("command", "") for g in groups for h in g.get("hooks", []))
+    except Exception:
+        return False  # unreadable settings must never cost a backup
+
+
 def compact_backup(hook_input: dict) -> None:
     """PreCompact: copy the transcript to ~/.claude/compact-backups/, then prune.
 
@@ -3539,7 +3553,7 @@ def compact_backup(hook_input: dict) -> None:
     import shutil
 
     transcript_path = hook_input.get("transcript_path", "")
-    if not transcript_path:
+    if not transcript_path or _own_backup_hook():
         return
     src = Path(transcript_path)
     if not src.exists():
