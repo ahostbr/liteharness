@@ -56,6 +56,14 @@ PRIVATE_SKILLS: tuple[str, ...] = (
     "ls-release-litesuite",
     # Anthropic's own PDF skill. Its licence forbids redistribution: never vendor it.
     "ls-pdf",
+    # Text from other projects that may not be passed on under this package's licence: no licence at all
+    # (the review skill, meta-agent, mp-*) or AGPL (the pentest set). Never vendor them. Agent files go by
+    # file name; the copy's ignore patterns cover every subtree.
+    "ls-typescript-react-reviewer",
+    "meta-agent.md",
+    "mp-builder.md",
+    "mp-validator.md",
+    "pentest-*.md",
     # the user, 2026-08-16: never ship. Removed from PUBLIC_SKILLS in the same edit —
     # naming a skill in BOTH sets makes the sync ABORT by design, so a one-sided
     # move here would have looked like a denylist working and been a broken gate.
@@ -114,7 +122,7 @@ PUBLIC_SKILLS: frozenset[str] = frozenset({
     "ls-sessions", "ls-skill-author", "ls-spawnteam",
     "ls-stitch-pipeline", "ls-taste", "ls-thinker",
     "ls-tldr", "ls-train", "ls-tts",
-    "ls-typescript-react-reviewer", "ls-vault", "ls-video-download",
+    "ls-vault", "ls-video-download",
     "ls-video-lens", "ls-watch", "ls-worker",
     "ls-youtube",
     # the user, 2026-09-23 (liteask a-1fa60460): "Public, scrub gauntlet's paths".

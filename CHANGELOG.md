@@ -37,6 +37,20 @@ Three changes since 0.4.12. None has been checked end to end by the maintainer.
   (T0654), so a seat spawned by an agent can be pointed at the same engine backend as
   its parent instead of defaulting.
 
+## [0.4.12.post1] — 2026-12-26
+
+A licence clean-up of the bundled catalog. It is 0.4.12 with the licences put right; the code is the same.
+
+### Removed
+- The skill `ls-pdf`. Its licence does not allow passing it on.
+- The skill `ls-typescript-react-reviewer` and the agent types `meta-agent`, `mp-builder`, `mp-validator` and
+  `pentest-*` (nine). They hold text from projects without a licence or under one that does not fit this package.
+
+### Added
+- `THIRD_PARTY.md` names every part of the catalog that came from another project. The authors' licence texts now
+  stand beside `ls-taste`, `ls-caveman-mode`, `ls-find-skills` and `ls-design-huashu`; `ls-gauntlet` and
+  `ls-canvas-design` name their source, its licence and that they were changed.
+
 ## [0.4.12] — 2026-11-28
 
 Four changes since 0.4.11. None has been checked end to end by the maintainer.
