@@ -54,6 +54,8 @@ PRIVATE_SKILLS: tuple[str, ...] = (
     "ls-streaming-sl-obs",
     "streaming-sl-obs",
     "ls-release-litesuite",
+    # Anthropic's own PDF skill. Its licence forbids redistribution: never vendor it.
+    "ls-pdf",
     # the user, 2026-08-16: never ship. Removed from PUBLIC_SKILLS in the same edit —
     # naming a skill in BOTH sets makes the sync ABORT by design, so a one-sided
     # move here would have looked like a denylist working and been a broken gate.
@@ -105,7 +107,7 @@ PUBLIC_SKILLS: frozenset[str] = frozenset({
     "ls-k-find-app", "ls-leader", "ls-librarian",
     "ls-library", "ls-liteharness", "ls-litetui",
     "ls-litewatch", "ls-local-lens", "ls-max-parallel",
-    "ls-max-swarm", "ls-pdf",
+    "ls-max-swarm",
     "ls-plan-w-quizmaster", "ls-plan-w-quizmaster-sonnet", "ls-playwright-e2e-screenshots",
     "ls-rebuild-release", "ls-repo-rank", "ls-reviewer",
     "ls-scout", "ls-self-improve", "ls-sentinel",
