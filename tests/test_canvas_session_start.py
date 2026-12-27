@@ -54,6 +54,14 @@ def test_session_start_teaches_the_canvas_display_routes_and_result_habit(tmp_pa
     assert "glb -> center; image/video -> background" in stdout
 
 
+def test_session_start_states_the_media_hard_rule(tmp_path):
+    """The user 2026-11-25: 'litesuite running = all media is displayed threw it to me'."""
+    stdout = _session_start_stdout(tmp_path)
+    assert "HARD RULE" in stdout and "LiteSuite running = ALL media is shown" in stdout
+    assert "ask action=media path=" in stdout and "lst run ask action=media" in stdout
+    assert "A bare file path in chat is not shown" in stdout
+
+
 def test_session_start_teaches_browser_tabs_by_default(tmp_path):
     """T0234 (the user, 2026-09-30): agents use the tab system of one browser pane, not a new pane per page."""
     stdout = _session_start_stdout(tmp_path)

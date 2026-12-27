@@ -73,6 +73,18 @@ def test_every_card_fits_2_kb_and_points_at_the_full_doctrine(tier):
     assert ("THE LOOP" in card) == (tier == "orchestrator")  # the orchestrator 7a47fe07 (1)
 
 
+@pytest.mark.parametrize("tier", TIERS)
+def test_the_media_rule_is_on_every_card_while_litesuite_runs_and_only_then(tier, monkeypatch):
+    """The user 2026-11-25: LiteSuite running = all media shown through it. The startup cheatsheet is gone
+    after the first compaction, so the card must carry it, and the card must still fit 2 KB."""
+    monkeypatch.delenv("LITEHARNESS_MODE", raising=False)
+    with_app = prompts.tier_card(tier, litesuite_hint=True)
+    assert prompts.MEDIA_RULE in with_app and "ask action=media" in with_app
+    assert len(with_app.encode("utf-8")) <= prompts.TIER_CARD_MAX_BYTES
+    assert with_app.splitlines()[-1].startswith("Full doctrine: ")  # the pointer stays last
+    assert prompts.MEDIA_RULE not in prompts.tier_card(tier, litesuite_hint=False)
+
+
 def test_every_path_the_card_names_exists(prompt_library):
     # Knuth M-1: "bootstrap-harness.md beside it" was false for every tier whose
     # doctrine lives in preambles/. The card now names absolute paths; each must exist.

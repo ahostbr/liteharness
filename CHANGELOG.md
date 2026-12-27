@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.12] — 2026-11-28
+
+Four changes since 0.4.11. None has been checked end to end by the maintainer.
+
+### Fixed
+- `liteharness pty-kill` (and the Codex manual script's monitor stop) closes only the true
+  descendants of the seat's process. It used `taskkill /T`, which walks parent pids, and
+  Windows keeps a dead parent's pid on its children and later gives that pid to another
+  process, so a kill could reach processes that were never part of the seat. The new
+  `liteharness/proctree.py` keeps a child only when it was created at or after its parent.
+- A seat's `canvas_session_id` follows the PTY its process actually runs in. When the
+  registering CLI is provably that PTY's own process or a direct child of its shell
+  (`liteharness/canvas_proof.py`, four rules, all required), registration writes that PTY's
+  id over a stored one. A stored id used to outlive its PTY, so compaction, kill, placement
+  and tab rename could aim at a session that no longer existed. Anything not proven, and
+  every failure, leaves the row as it was.
+
+### Changed
+- With LiteSuite running, the startup cheatsheet and the role card printed after every
+  compaction state one rule for every tier: media the human should see is shown through
+  LiteSuite (`ask action=media`), and a bare file path in chat is not shown. Standalone
+  role cards are unchanged.
+- The shipped `ls-youtube` skill is the copy the Claude Code plugin has carried since 1.0.27:
+  the transcript only is the default, and a downloaded video is deleted after use unless
+  you asked to keep it.
+
 ## [0.4.11] — 2026-11-17
 
 Two changes since 0.4.10. Neither has been checked end to end by the maintainer.
