@@ -19,7 +19,7 @@
     "hooks"
   ],
   "file_count": 393,
-  "hash": "a832c78c142d",
+  "hash": "da378d9f299a",
   "upstream_provenance_status": "historical: source_repo/source_commit/source_path/synced_at record the prior upstream baseline; this reconciled tree was not synced to that commit",
   "reconciliation": {
     "task_id": "T0335-H",
@@ -470,7 +470,7 @@
       "skills/ls-youtube/evals/evals.json"
     ],
     "payload_file_count": 394,
-    "payload_sha256": "aa99a7b7c95fcb13f0d12f63896eba072a833162d2cbb038f67ba60ee826b21a",
+    "payload_sha256": "6c78a54b03813e9b7552a539ea0a32ccae4dca38d4c4c9f0dff8bc561db63367",
     "payload_hash_scope": "all projected catalog files including __init__.py; excludes only top-level PROVENANCE.json and runtime families",
     "candidate_commit_binding": "final immutable candidate commit recorded externally; no self-referential commit SHA",
     "artifact_verification": "pending separate wheel/sdist payload comparison; recalculated source stamp alone is not artifact proof",

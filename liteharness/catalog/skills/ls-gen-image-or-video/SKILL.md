@@ -23,24 +23,26 @@ Read the user's request. Determine if they need an **image** or a **video**:
 
 - **Video signals:** "animated", "video", "scroll animation", "exploding view", "rotating", "3D animation", "hero background video", "motion", "cinematic", "panning shot", "Veo", "mp4"
 - **Image signals:** "image", "banner", "mockup", "screenshot", "poster", "thumbnail", "png", "jpg"
-- **Ambiguous:** Ask which they want via AskUserQuestion.
+- **Ambiguous:** Make the image and say that a video is possible. An image costs nothing extra, a video costs money.
 
 ---
 
-## Step 2: Gather Parameters (MANDATORY)
+## Step 2: Settle the Parameters
 
-**If the request or brief leaves the subject, style or format open, ask with AskUserQuestion before generating; if the user's own rules name another way to ask, use that way, here and in the sections below. If the request already says what is wanted, generate.**
+Take what the request says, work out the rest from its purpose, and fill what is left with the defaults below. Then generate, and name the values you chose in your report. Don't ask about a value that has a default.
 
-**The ONLY exception:** If the user's message explicitly provides ALL required parameters, skip straight to Step 3.
+Ask only for what nobody but the user can know (which picture to edit, which product to show), in one short message. If another agent gave you the task, ask that agent. A question dialog stops the whole session until somebody at the screen answers it, so don't open one while you work without the user.
 
-### For Images — collect these 4:
+**A video costs money.** Before the first paid call, name the length, the model and the price, and wait for a yes. The same goes for more variants. No second yes is needed for what the user already ordered with its price known.
+
+### Images
 
 1. **Aspect ratio** — `1:1`, `3:4`, `4:3`, `9:16`, `16:9` (default), `21:9`. On this route the ratio is WRITTEN INTO THE PROMPT ("wide 16:9 banner", "square", "tall 9:16 story"); size and quality are `auto` on the wire.
-2. **Reference images** — paths or "none" (a reference turns the call into an EDIT: the model sees the picture)
+2. **Reference images** — paths, default none (a reference turns the call into an EDIT: the model sees the picture)
 3. **Purpose** — hero banner, social post, ad, mockup, icon set, etc.
 4. **Save location** — default: `~/Pictures/gen-image/`
 
-### For Videos — collect these 6:
+### Videos
 
 1. **Aspect ratio** — `16:9` (default) or `9:16`
 2. **Resolution** — `720p` (default), `1080p`, `4k` (1080p/4k require duration=8)
@@ -48,49 +50,7 @@ Read the user's request. Determine if they need an **image** or a **video**:
 4. **Model** — `fast` (default, $0.15/sec) or `standard` ($0.40/sec)
 5. **Purpose** — hero background, scroll animation, product demo, social, etc.
 6. **Save location** — default: `~/Videos/gen-video/`
-
-**Also ask:** Do they have a starting image? (enables image-to-video mode)
-
-### AskUserQuestion templates:
-
-**Image:**
-
-```
-Before I generate the image:
-
-1. **Aspect ratio?** 16:9 (banner), 1:1 (social), 9:16 (story)? [default: 16:9]
-2. **Reference images?** Any existing images to match or edit? (paste paths or "none")
-3. **Purpose?** Hero banner, social post, ad, mockup, icon set, etc.?
-4. **Save to?** [default: ~/Pictures/gen-image/]
-```
-
-**Video:**
-
-```
-Before I generate the video:
-
-1. **Aspect ratio?** 16:9 (landscape) or 9:16 (portrait)? [default: 16:9]
-2. **Resolution?** 720p, 1080p, or 4k? [default: 720p]
-3. **Duration?** 4, 6, or 8 seconds? [default: 8]
-4. **Model?** fast (~$1.20/8s) or standard (~$3.20/8s)? [default: fast]
-5. **Starting image?** Any image to animate from? (paste path or "none")
-6. **Save to?** [default: ~/Videos/gen-video/]
-```
-
-**Omit any parameter the user already provided.**
-
-### Red flags — if you're thinking any of these, STOP:
-
-- "I'll just ask in chat" — NO. Use the AskUserQuestion tool.
-- "I have enough info" — Do you have ALL required params? If not, ask.
-- "I'll use defaults" — The USER picks defaults, not you. Ask them.
-- "Let me generate first and ask later" — WRONG ORDER. Ask first.
-
-## Ongoing: Keep Asking Via AskUserQuestion
-
-After generating, you remain in generation mode. Any follow-up questions — regeneration, tweaks, batch requests — MUST go through AskUserQuestion, NOT plain text.
-
-**Stop condition:** Only stop if the user explicitly moves on to a different topic.
+7. **Starting image** — default none; with one, use image-to-video
 
 ---
 
@@ -364,7 +324,7 @@ curl -X POST http://127.0.0.1:8200/v1/marketing/generate/image \
 - Specify camera movement (orbit, pan, zoom, dolly, static)
 - Say "white background" or "dark background" for easy website integration
 - Say "nothing goes outside the frame" to keep assets contained
-- Generate 2-3 variants and pick the best one
+- With the user's yes to the price, generate 2-3 variants and pick the best one
 - For scroll-synced: extract frames as JPEGs with ffmpeg after generation
 
 ### Post-Processing: Background Removal (MANDATORY for Images)
@@ -419,10 +379,10 @@ ffmpeg -i hero.mp4 -vcodec libx264 -crf 28 -preset slow -an hero_compressed.mp4
 ## Protocol
 
 1. Detect media type (image vs video)
-2. Gather parameters via AskUserQuestion
+2. Settle the parameters; for a video, get a yes to the price
 3. **Image:** run `codex_image.py` (Codex ImageGen, default) or LiteImage/Gateway fallback
 4. **Image:** remove background (MANDATORY — see Post-Processing section)
 5. **Video:** run `gen_video.py` (Veo default)
 6. Review output (use Read tool on saved path)
 7. Post-process if needed (frame extraction, compression)
-8. Generate 2-3 variants for A/B testing when doing marketing work
+8. For marketing work, offer 2-3 variants to compare (images: just make them)

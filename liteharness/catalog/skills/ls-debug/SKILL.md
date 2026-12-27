@@ -148,18 +148,31 @@ Monitor({ description: "<Component> debug log (full)", persistent: false, timeou
 
 ## Step 4: Rebuild and Launch
 
-Run from your LiteSuite repository root (requires LiteSuite source checked out):
+**Never stop Electron by name.** `taskkill /im electron.exe` closes the user's running LiteSuite with every terminal and agent in it, and every other Electron app started the same way. The only process you may stop is a copy you started yourself, by its process id.
 
-```bash
-# Replace <litesuite-root> with your LiteSuite repository path
-cd <litesuite-root> && taskkill //f //im electron.exe 2>/dev/null
-bunx turbo run build --filter=@litesuite/desktop --force 2>&1 | tail -3
-bun run start:desktop 2>&1 &
+Build in the checkout you are editing (requires LiteSuite source checked out):
+
+```powershell
+Set-Location <litesuite-root>
+bunx turbo run build --filter=@litesuite/desktop --force
+```
+
+Then look whether LiteSuite is already running:
+
+- **It runs:** leave it alone. A second copy with the same profile closes itself at once, so starting one proves nothing. Tell the user the build is ready and what to do after the restart; the restart is theirs.
+- **It does not run:** start your copy without a tie to your own console, and keep its process id:
+
+```powershell
+$dev = Start-Process bun -ArgumentList 'run','start:desktop' -WorkingDirectory <litesuite-root> -WindowStyle Hidden -PassThru `
+  -RedirectStandardOutput "$env:TEMP\litesuite-dev.log" -RedirectStandardError "$env:TEMP\litesuite-dev.err.log"
+$dev.Id
+# later, only this copy and its children:
+taskkill /PID <that id> /T /F
 ```
 
 > **Note:** This skill targets LiteSuite's Electron codebase. If you are debugging a different Electron app, adapt the build command to your project's package manager and script names.
 
-The user always restarts the app after changes. Never ask if they restarted. If a change isn't reflected, the code is wrong.
+Once the user has restarted the app, never ask if they restarted. If a change isn't reflected, the code is wrong.
 
 ## Step 5: Read → Fix → Add More Logging → Repeat
 

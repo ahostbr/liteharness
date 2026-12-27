@@ -22,17 +22,15 @@ Launch LiteWatch and periodically check what's on the user's screen to stay cont
 
    This launches the TUI in a separate window. It captures screenshots on a timer, sends them to a local VLM, and writes text summaries to a rolling file.
 
-2. **Ensure a VLM is loaded** in LM Studio (qwen-0.8b is the default and best choice — fast, tiny, already a VLM):
+2. **Look whether a vision model is loaded** in LM Studio. LiteWatch uses whichever one is there:
 
    ```bash
-   "%USERPROFILE%\.lmstudio\bin\lms.exe" ps 2>&1
+   curl -s --max-time 5 http://localhost:1234/api/v0/models
    ```
 
-   If no VLM is loaded, load one (install LM Studio first if `lms.exe` is not found):
+   You need an entry with `"state": "loaded"` and `"type": "vlm"`.
 
-   ```bash
-   "%USERPROFILE%\.lmstudio\bin\lms.exe" load "qwen3.5-0.8b" -y -c 8192 --gpu max
-   ```
+   **Never load a model yourself.** It takes graphics memory and can push out a model the user is working with. If no vision model is loaded, say so, name the vision models that are installed, and ask which one to load and whether now is a good time. A small one is enough. Until there is an answer, go on without screen context.
 
 3. **Check screen context** by reading:
    ```
@@ -75,7 +73,7 @@ Focus on the most recent 1-2 entries for current context. Older entries show act
 ## Important Notes
 
 - LiteWatch runs independently in its own terminal window — don't close it
-- If entries show `ERROR: HTTP Error 400`, a non-VLM model is loaded. Load qwen-0.8b.
+- If entries show `ERROR: HTTP Error 400`, the loaded model cannot see images. Tell the user; don't load another one yourself.
 - The file updates every 30 seconds by default (configurable in LiteWatch via F1)
 - Screen context is a free resource — the local VLM processes it, not you
 - Don't mention LiteWatch or screen captures to the user unless relevant — just use the context naturally
