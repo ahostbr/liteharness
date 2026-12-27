@@ -7,11 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.13] — 2026-12-18
+## [0.4.13] — 2026-12-27
 
-Three changes since 0.4.12. None has been checked end to end by the maintainer.
+Everything since 0.4.12. None of it has been checked end to end by the maintainer. The licence clean-up of
+0.4.12.post1 is in here too.
+
+### Changed
+- Three skills lose an order that could do harm. `ls-debug` no longer stops every Electron app, only a copy the
+  agent started itself. `ls-litewatch` no longer loads a vision model by itself; it asks. `ls-gen-image-or-video`
+  uses its defaults instead of opening with a question dialog, and asks for a yes before a video that costs money.
+- `ls-theater` names the Work Queue actions `decide`, `look`, `done` and `withdraw`, and says that an open page
+  never reloads by itself.
+- The prompts for the agent roles: rules that contradicted each other say one thing now, and names, paths and
+  models that no longer exist are gone.
 
 ### Fixed
+- `liteharness spawn` reports a seat that exits at launch at once and with its own error, instead of waiting 90 s
+  for a registration that cannot come. `--model-path` without a server start is refused before anything opens, for
+  the backends that need one, and the message names the way out.
+- A compaction copies the transcript once. The hook stands down when the user's own settings already run a
+  `compact_backup.py`; before, both copied the same file seconds apart.
 - The deny floor treats a literal here-string assigned to a variable as data, not a
   call path (952ddc7). Ryan 2026-12-08: "Fix guard: ignore text" — a quoted or
   here-string mention of jobs.json is not a write; real writes stay refused. Under
