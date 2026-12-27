@@ -15,7 +15,8 @@ The user gives a goal. You hand back ONE short paste-ready prompt plus ONE `/goa
 2. **The verdict form.** APPROVE / REQUEST-CHANGES / BLOCK (`prompts/protocols/review-verdicts.md`) becomes binary **OURS / BAR**, with **UNEVALUABLE as BLOCK's honest cousin** — a verdict that refuses to be a verdict, stated as such.
 3. **The enforcement.** Convergence-by-doctrine (`prompts/protocols/convergence-signals.md`) gains a harness-native gate: `/goal` blocks stopping, dynamic `/loop` re-enters. The no-finish-line lives in the CLI, not in prose.
 
-Modeled originally on `robonuggets/gauntlet-loop`; its blind critics are rejected by ruling (below).
+Modeled originally on `robonuggets/gauntlet-loop` (https://github.com/robonuggets/gauntlet-loop,
+CC BY 4.0, https://creativecommons.org/licenses/by/4.0/, changed for LiteHarness); its blind critics are rejected by ruling (below).
 
 > Every integration claim below carries a `file:line` citation, verified 2026-08-22. Lines drift — **cite the symbol, keep the line as a hint** — but a claim with no anchor is not a claim.
 
