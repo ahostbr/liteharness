@@ -6,7 +6,7 @@ every agent to "read your tier preamble before acting" without saying where, no 
 code loaded them, and the TS spawner that did load them (a) pointed at a directory absent
 from packaged builds and (b) is dormant (worker_cli=litecode). Verified 2026-08-07.
 
-Two delivery modes (Ryan's ruling, 2026-08-07 — "liteharness essentially has two modes"):
+Two delivery modes (the user's ruling, 2026-08-07 — "liteharness essentially has two modes"):
 
   litesuite   — the agent runs INSIDE a LiteSuite pane (bridge token / pane id present).
                 LiteSuite itself teaches app operation via the Spatial Bootstrap cheatsheet
@@ -33,7 +33,19 @@ import re
 from pathlib import Path
 from typing import Optional, Tuple
 
+from . import roles as _roles
+
 # ── Composition tables ───────────────────────────────────────────────────────
+
+# The tables below are keyed by the doctrine FILE families (preambles/leader-preamble.md,
+# cognitive-architectures/workers/...) whose names predate the role rename. Every public
+# entry point takes a role OR an old tier word and resolves it with `_family()`.
+
+
+def _family(tier, default: str = "") -> str:
+    """A role or an old tier word -> the key the tables below use ('' / default if empty)."""
+    word = (tier or "").strip().lower()
+    return _roles.wire_tier(word) or default
 
 #: tier → the role/preamble file that defines it. Unknown tiers fall back to the
 #: worker preamble — a REAL file (the old TS fallback pointed at "worker.md",
@@ -52,6 +64,9 @@ FALLBACK_TIER_FILE = "preambles/worker-preamble.md"
 #: Delivered in BOTH modes — the harness methodology (tiers, task board, branching,
 #: commit trailers, HITL).
 ALWAYS_FILES = ["bootstrap-harness.md"]
+
+#: App-only doctrine: standalone seats may have neither the canvas nor this file.
+LITESUITE_FILES = ["canvas-display.md"]
 
 #: standalone-only doctrine layer, per tier ("the whole litesuite prompts" — outside
 #: LiteSuite these are unreachable by path, so they ride inline).
@@ -120,9 +135,9 @@ def resolve_prompts_dir() -> Tuple[Optional[Path], str]:
     # SIBLING checkout. The walk-up above only fires when this package sits INSIDE
     # LiteSuite, which was true while it lived at LiteSuite/packages/liteharness and
     # stopped being true the moment it moved to its own repo (2026-08-12). From
-    # C:\Projects\liteharness-oss the walk-up looks for C:\Projects\resources\... and
+    # <workspace>/liteharness-oss the walk-up looks for <workspace>/resources/... and
     # C:\resources\..., neither of which exists, so a dev box silently lost its repo
-    # root and fell through to the packaged install - which still ships ryan.md.
+    # root and fell through to the packaged install - which still ships the user.md.
     # Caught by diagnose() during the merge, not by any test: every resolution still
     # "worked", it just answered from the wrong tree.
     for parent in list(here.parents)[:8]:
@@ -157,6 +172,14 @@ def resolve_prompts_dir() -> Tuple[Optional[Path], str]:
 # dir, then search ALL of them.
 _COG_TIER_DIRS = ("thinkers", "reviewers", "workers", "leaders", "orchestrator")
 
+# T0463-B: pure/ holds the bare architecture of every polymath, and for some (matas,
+# poirot) it is the ONLY copy, so a resolver blind to it booted those seats generic.
+# Searched only after every tier dir in every root: a tier file always wins.
+_COG_LAST_DIRS = ("pure",)
+
+# A fleet seat name carrying its card: Gamma-T0463-L, Carmack-T0306S-W2, Holmes-T0463-W.
+_CARD_SUFFIX = re.compile(r"^(.+?)-T\d+[A-Za-z0-9]*(?:-[^-]+)*$")
+
 _TIER_TO_COG_DIR = {
     "thinker": "thinkers",
     "reviewer": "reviewers",
@@ -166,7 +189,8 @@ _TIER_TO_COG_DIR = {
 }
 
 
-def resolve_cognitive_file(name: str, tier: str | None = None) -> Optional[Path]:
+def resolve_cognitive_file(name: str, tier: str | None = None, *,
+                           tier_default: bool = True) -> Optional[Path]:
     """Map a polymath name to its cognitive-architecture file, if one ships.
 
     Returns the file for e.g. name="Linus" regardless of which tier directory
@@ -176,47 +200,49 @@ def resolve_cognitive_file(name: str, tier: str | None = None) -> Optional[Path]
     # MUST use the same slug function the WRITE path uses (resolve_orchestrator_target).
     # A bare .lower() matches it for single-word names and DIVERGES for every multi-word
     # one: "The Warden" is written as `the-warden.md` and was looked up as `the warden.md`,
-    # which silently fell through to the tier default. Invisible for "Sentinel" — the one
+    # which silently fell through to the tier default. Invisible for "the orchestrator" — the one
     # name the author tested — and broken for the first user who picks two words.
-    slug = orchestrator_slug(name)
     if not name or not name.strip():
         return None
 
-    # USER OVERLAY FIRST. Generated architectures live in a user-owned directory that
-    # survives upgrades (see user_prompts_dir). Searched ahead of the shipped library so
-    # a personalised file always beats the shipped exemplar of the same name — and so
-    # write and read remain the same lookup, which is the property the old
-    # derive-write-from-read design was protecting.
-    preferred_dir = _TIER_TO_COG_DIR.get((tier or "").strip().lower())
-    user_base = user_prompts_dir() / "cognitive-architectures"
-    user_order = [preferred_dir] if preferred_dir else []
-    user_order += [d for d in _COG_TIER_DIRS if d != preferred_dir]
-    for d in user_order:
-        f = user_base / d / f"{slug}.md"
-        if f.is_file():
-            return f
-
-    # Nothing in the overlay: an older version may have written into a shipped tree, one
-    # upgrade from destruction. Rescue it rather than resolving through it.
-    # Only when the CALLER said orchestrator - never inferred - because every other tier
-    # resolves SHIPPED polymath files, and copying one of those into a user overlay would
-    # shadow the shipped version permanently and silently stop it receiving updates.
-    if (tier or "").strip().lower() == "orchestrator":
-        migrated = migrate_generated_architecture(name, "orchestrator")
-        if migrated is not None and migrated.is_file():
-            return migrated
-
-    pdir, _src = resolve_prompts_dir()
-    if pdir is None:
-        return None
-    base = pdir / "cognitive-architectures"
-    preferred = _TIER_TO_COG_DIR.get((tier or "").strip().lower())
+    preferred = _TIER_TO_COG_DIR.get(_family(tier))
     order = [preferred] if preferred else []
     order += [d for d in _COG_TIER_DIRS if d != preferred]
-    for d in order:
-        f = base / d / f"{slug}.md"
-        if f.is_file():
-            return f
+    user_base = user_prompts_dir() / "cognitive-architectures"
+    libs: Optional[list[Path]] = None  # the shipped library, resolved once, on first need
+
+    # The full name first, everywhere; only on a full miss the name without its card
+    # suffix (T0463-B). A plain fleet name has no suffix and still misses quietly.
+    stem = card_suffix_stem(name)
+    for attempt in [name] + ([stem] if stem else []):
+        slug = orchestrator_slug(attempt)
+
+        # USER OVERLAY FIRST. Generated architectures live in a user-owned directory that
+        # survives upgrades (see user_prompts_dir). Searched ahead of the shipped library so
+        # a personalised file always beats the shipped exemplar of the same name — and so
+        # write and read remain the same lookup, which is the property the old
+        # derive-write-from-read design was protecting.
+        hit = _first_cognitive_file([user_base], order, slug)
+        if hit is not None:
+            return hit
+
+        # Nothing in the overlay: an older version may have written into a shipped tree, one
+        # upgrade from destruction. Rescue it rather than resolving through it.
+        # Only when the CALLER said orchestrator - never inferred - because every other tier
+        # resolves SHIPPED polymath files, and copying one of those into a user overlay would
+        # shadow the shipped version permanently and silently stop it receiving updates.
+        if attempt is name and preferred == "orchestrator":
+            migrated = migrate_generated_architecture(name, "orchestrator")
+            if migrated is not None and migrated.is_file():
+                return migrated
+
+        if libs is None:
+            pdir, _src = resolve_prompts_dir()
+            libs = [pdir / "cognitive-architectures"] if pdir is not None else []
+        hit = (_first_cognitive_file(libs, order, slug)
+               or _first_cognitive_file([user_base, *libs], _COG_LAST_DIRS, slug))
+        if hit is not None:
+            return hit
 
     # Tier default. An orchestrator MUST have an architecture — orchestrator-role.md calls
     # it "your operating system" and marks the read MANDATORY — so a user whose orchestrator
@@ -225,11 +251,39 @@ def resolve_cognitive_file(name: str, tier: str | None = None) -> Optional[Path]
     # Deliberately NARROW: only the PREFERRED tier, and only when that tier ships a
     # default.md. A worker named "BottleRender" still returns None, which the docstring
     # above promises and which a blanket fallback would have broken.
-    if preferred:
-        fallback = base / preferred / "default.md"
+    # T0465: a NAME-derived lookup only. An explicit --cognitive passes tier_default=False,
+    # so `--tier orchestrator --cognitive bogus` misses (and is refused) instead of booting this.
+    if tier_default and preferred and libs:
+        fallback = libs[0] / preferred / "default.md"
         if fallback.is_file():
             return fallback
     return None
+
+
+def _first_cognitive_file(roots: list[Path], dirs, slug: str) -> Optional[Path]:
+    for root in roots:
+        for d in dirs:
+            f = root / d / f"{slug}.md"
+            if f.is_file():
+                return f
+    return None
+
+
+def card_suffix_stem(name: str) -> Optional[str]:
+    """'Gamma-T0463-L' -> 'Gamma'; None when the name carries no card suffix."""
+    m = _CARD_SUFFIX.match((name or "").strip())
+    return m.group(1) if m else None
+
+
+def list_cognitive_names() -> list[str]:
+    """Every name resolve_cognitive_file can answer for: the sorted union of file stems
+    over the user overlay and the shipped library, tier dirs and pure/ alike."""
+    roots = [user_prompts_dir() / "cognitive-architectures"]
+    pdir, _src = resolve_prompts_dir()
+    if pdir is not None:
+        roots.append(pdir / "cognitive-architectures")
+    return sorted({f.stem for root in roots for d in _COG_TIER_DIRS + _COG_LAST_DIRS
+                   if (root / d).is_dir() for f in (root / d).glob("*.md")})
 
 
 def orchestrator_slug(name: str) -> str:
@@ -254,7 +308,7 @@ def user_prompts_dir() -> Path:
     So the entire output of the user's interview was being written into a directory a
     package manager owns. On the next `plugin update` the architecture is orphaned and
     verify_orchestrator_identity() silently starts returning the SHIPPED DEFAULT for an
-    orchestrator that worked yesterday — the ryan.md failure again, with TIME as the axis
+    orchestrator that worked yesterday — the the user.md failure again, with TIME as the axis
     instead of naming.
 
     ⭐⭐ The tell was an asymmetry already in this module: resolve_skill_target() writes to
@@ -273,7 +327,7 @@ def user_prompts_dir() -> Path:
 
 
 def _user_architecture_path(name: str, tier: str = "orchestrator") -> Path:
-    tier_dir = _TIER_TO_COG_DIR.get((tier or "").strip().lower(), "orchestrator")
+    tier_dir = _TIER_TO_COG_DIR.get(_family(tier), "orchestrator")
     return user_prompts_dir() / "cognitive-architectures" / tier_dir / f"{orchestrator_slug(name)}.md"
 
 
@@ -297,7 +351,7 @@ def migrate_generated_architecture(name: str, tier: str = "orchestrator") -> Opt
 
     Returns the overlay path when a migration happened, else None.
     """
-    if (tier or "").strip().lower() != "orchestrator":
+    if _family(tier) != "orchestrator":
         return None
     slug = orchestrator_slug(name)
     if slug == "default":
@@ -479,20 +533,20 @@ def compose(tier: str, mode: str) -> str:
     prompts_dir, source = resolve_prompts_dir()
     if prompts_dir is None:
         return (
-            "[LITEHARNESS] ⚠ TIER PREAMBLE NOT DELIVERED — no prompt library found "
-            f"({source}). You are operating WITHOUT tier doctrine: stay within your "
+            "[LITEHARNESS] ⚠ ROLE PREAMBLE NOT DELIVERED — no prompt library found "
+            f"({source}). You are operating WITHOUT role doctrine: stay within your "
             f"spawn prompt, make no destructive or outward-facing moves, and report "
             f"this delivery failure to your orchestrator/human immediately."
         )
 
-    tier_key = (tier or "").strip().lower()
+    tier_key = _family(tier)
     tier_file = TIER_FILES.get(tier_key)
     warn = ""
     if tier_file is None:
         tier_file = FALLBACK_TIER_FILE
         warn = (
-            f"\n> ⚠ Unknown tier '{tier}' — delivering the worker preamble as the "
-            f"safe default. If your tier is real, add it to TIER_FILES in "
+            f"\n> ⚠ Unknown role '{tier}' — delivering the builder preamble as the "
+            f"safe default. If your role is real, add it to TIER_FILES in "
             f"liteharness/prompts.py and to the prompt library."
         )
 
@@ -505,7 +559,11 @@ def compose(tier: str, mode: str) -> str:
     else:
         sections.append(_fill_slots(body))
 
-    for rel in ALWAYS_FILES + (STANDALONE_EXTRAS.get(tier_key, []) if mode == "standalone" else []):
+    mode_files = (
+        LITESUITE_FILES if mode == "litesuite"
+        else STANDALONE_EXTRAS.get(tier_key, []) if mode == "standalone" else []
+    )
+    for rel in ALWAYS_FILES + mode_files:
         text = _read(prompts_dir, rel)
         if text is None:
             missing.append(rel)
@@ -519,11 +577,10 @@ def compose(tier: str, mode: str) -> str:
         "need a running LiteSuite; your doctrine is inlined below in full"
     )
     header = (
-        f"## Tier Preamble — {tier_key or 'worker'} ({mode})\n"
+        f"## Role Preamble — {_roles.canonical(tier_key)} ({mode})\n"
         f"You are running {where}.\n"
-        f"Tool access is NOT tier-gated (manifests deleted 496dbdd9): these rules are "
-        f"your ONLY constraint — a thinker/reviewer edits nothing because doctrine says "
-        f"so, not because it can't.\n"
+        f"Tool access is NOT role-gated: a scout/critic edits nothing because the "
+        f"assigned scope is read-only, not because it can't.\n"
         f"Prompt library: {prompts_dir} (source {source}) — protocols/, "
         f"cognitive-architectures/ live there.{warn}"
     )
@@ -534,6 +591,59 @@ def compose(tier: str, mode: str) -> str:
         )
 
     return header + "\n\n" + "\n\n---\n\n".join(sections)
+
+
+TIER_CARDS_FILE = Path(__file__).with_name("tier_cards.json")
+
+#: the user's ceiling for what a compaction re-injects: "A <=2 KB tier card + pointer".
+TIER_CARD_MAX_BYTES = 2048
+
+
+#: Hard rule for EVERY tier while LiteSuite is running (the user 2026-11-25: "litesuite running = all
+#: media is displayed threw it to me"). It is printed in the SessionStart cheatsheet, in the role card
+#: after every compaction (a long-lived seat compacts many times and the startup text is gone), and
+#: taught by the LiteSuite plugin's canvas-display.md. One line so the card stays under TIER_CARD_MAX_BYTES.
+MEDIA_RULE = (
+    "Every image, video, audio clip or page the human should see is shown through LiteSuite: "
+    "`ask action=media path=<abs path> title=...` (MCP `ask`, or `lst run ask action=media`; "
+    "interactive pages: Theater). A bare file path in chat is not shown. "
+    "Only when LiteSuite is down, give the path."
+)
+
+
+def tier_card(tier: str, litesuite_hint: Optional[bool] = None) -> str:
+    """The <=2 KB card SessionStart(source=compact) prints instead of the full doctrine.
+
+    Composed from tier_cards.json, so ratified wording is a one-file edit: the LOOP
+    (only where the tier's include_loop is true), the tier's own five rules, and the
+    pointer to the full doctrine plus the command that reprints it. A tier with no
+    entry gets the pointer alone. While LiteSuite is running (detect_mode) the media
+    hard rule (MEDIA_RULE) sits just above that pointer, for every tier.
+    """
+    import json
+
+    data = json.loads(TIER_CARDS_FILE.read_text(encoding="utf-8"))
+    key = _family(tier, "worker")
+    entry = data.get("tiers", {}).get(key, {})
+    shown = _roles.canonical(key)
+    lines = [f"## Role card: {shown} (after compaction; the full doctrine is one Read away)"]
+    if entry.get("include_loop"):
+        lines.append("THE LOOP (outranks everything):")
+        lines += [f"{i}. {r['rule']}" for i, r in enumerate(data.get("loop", []), 1)]
+    if entry.get("rules"):
+        lines.append(f"Your {shown} rules:")
+        lines += [f"{i}. {r['rule']}" for i, r in enumerate(entry["rules"], 1)]
+    if detect_mode(litesuite_hint) == "litesuite":
+        lines.append(f"LiteSuite is running, so media goes through it (hard rule, the user 2026-11-25): {MEDIA_RULE}")
+    prompts_dir, source = resolve_prompts_dir()
+    doctrine = entry.get("doctrine") or TIER_FILES.get(key) or FALLBACK_TIER_FILE
+    if prompts_dir is not None:
+        where = f"{prompts_dir / doctrine} and {prompts_dir / ALWAYS_FILES[0]}"
+    else:
+        where = f"<prompt library not found: {source}>"
+    lines.append(f"Full doctrine: {where}. "
+                 f"Reprint it with your architecture: python -m liteharness.hooks doctrine")
+    return "\n".join(lines)
 
 
 def emit(tier: str, litesuite_hint: Optional[bool] = None) -> None:
@@ -553,11 +663,23 @@ def emit(tier: str, litesuite_hint: Optional[bool] = None) -> None:
 # ---------------------------------------------------------------------------
 
 
-def resolve_skill_target(name: str) -> Tuple[Optional[Path], str]:
+def identity_cli(cli: str | None = None) -> str:
+    """Normalize supported identity hosts; omitted CLI preserves Claude callers."""
+    if cli is not None and not isinstance(cli, str):
+        raise ValueError("identity CLI must be claude-code or codex-cli")
+    key = "claude-code" if cli is None else cli.strip().lower()
+    aliases = {"claude": "claude-code", "claude-code": "claude-code",
+               "codex": "codex-cli", "codex-cli": "codex-cli"}
+    if key not in aliases:
+        raise ValueError(f"unsupported identity CLI {cli!r}; choose claude-code or codex-cli")
+    return aliases[key]
+
+
+def resolve_skill_target(name: str, cli: str | None = None) -> Tuple[Optional[Path], str]:
     """Where the GENERATED slash-command skill for an orchestrator must be written.
 
     `/ls-init-liteharness` produced a personality file and nothing else, so the
-    command that loads it — Ryan's `/sentinel` — was a hand-built personal skill that
+    command that loads it — the user's `/marker` — was a hand-built personal skill that
     existed on exactly one machine. Every other user finished the interview with an
     architecture they had no way to invoke.
 
@@ -569,14 +691,16 @@ def resolve_skill_target(name: str) -> Tuple[Optional[Path], str]:
     Returns (path, reason). Never invents a fallback location: a skill written
     somewhere Claude Code does not scan is not a command, it is an unread file.
     """
+    host = identity_cli(cli)
     home = Path.home()
     if not home or not str(home).strip():
         return None, "no home directory resolved"
     slug = orchestrator_slug(name)
-    return home / ".claude" / "skills" / slug / "SKILL.md", f"claude-code skills dir for {slug!r}"
+    directory = ".claude" if host == "claude-code" else ".agents"
+    return home / directory / "skills" / slug / "SKILL.md", f"{host} skills dir for {slug!r}"
 
 
-def verify_orchestrator_identity(name: str) -> Tuple[bool, str]:
+def verify_orchestrator_identity(name: str, cli: str | None = None) -> Tuple[bool, str]:
     """Assert a generated orchestrator is actually LOADABLE under its own name.
 
     Generation is not done when the files exist — it is done when the RESOLVER
@@ -587,13 +711,14 @@ def verify_orchestrator_identity(name: str) -> Tuple[bool, str]:
          correct behaviour and also means a personalised file that landed in the wrong
          place is indistinguishable from success. Checking only "did it resolve" can
          never see this; you must check WHICH FILE resolved.
-      2. The architecture is named after the HUMAN. A `ryan.md` sitting beside
+      2. The architecture is named after the HUMAN. A `the user.md` sitting beside
          `default.md` looks like a completed interview and is never loaded by anything,
          because the resolver keys on the AGENT's name.
 
     Returns (ok, detail). Callers must be LOUD on False — an orchestrator silently
     running the generic architecture is the exact outcome the interview exists to avoid.
     """
+    identity_cli(cli)  # Reject unsupported hosts before architecture early returns.
     slug = orchestrator_slug(name)
     arch = resolve_cognitive_file(name, "orchestrator")
     if arch is None:
@@ -608,7 +733,7 @@ def verify_orchestrator_identity(name: str) -> Tuple[bool, str]:
     if arch.stat().st_size == 0:
         return False, f"architecture for {name!r} is EMPTY ({arch})"
 
-    skill, why = resolve_skill_target(name)
+    skill, why = resolve_skill_target(name, cli)
     if skill is None:
         return False, f"no skill target resolved: {why}"
     if not skill.is_file():
@@ -627,13 +752,13 @@ def verify_orchestrator_identity(name: str) -> Tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def diagnose(name: str = "Sentinel", tier: str = "orchestrator") -> str:
+def diagnose(name: str, tier: str = "orchestrator") -> str:
     """Show what EVERY candidate root holds, not just the winner.
 
     `resolve_prompts_dir()` returns the FIRST root that exists, which is the right
     behaviour and also means a single resolved path cannot reveal that two roots
     DISAGREE. Disagreeing roots is not hypothetical: on 2026-08-12 the repo tree
-    carried `sentinel.md` while the installed plugin cache still carried `ryan.md`,
+    carried `marker.md` while the installed plugin cache still carried `the user.md`,
     so the same call answered differently depending on which machine ran it, with no
     error either way.
 
@@ -674,7 +799,7 @@ def diagnose(name: str = "Sentinel", tier: str = "orchestrator") -> str:
         return "no prompt library resolved in ANY known location"
 
     for label, root in roots:
-        tier_dir = root / "cognitive-architectures" / (_TIER_TO_COG_DIR.get(tier, tier))
+        tier_dir = root / "cognitive-architectures" / (_TIER_TO_COG_DIR.get(_family(tier), tier))
         present = sorted(p.stem for p in tier_dir.glob("*.md")) if tier_dir.is_dir() else []
         mark = "HIT " if slug in present else "miss"
         lines.append(f"  [{mark}] {label:<22} {tier_dir}")
@@ -688,4 +813,6 @@ def diagnose(name: str = "Sentinel", tier: str = "orchestrator") -> str:
 if __name__ == "__main__":  # pragma: no cover
     import sys
 
-    print(diagnose(sys.argv[1] if len(sys.argv) > 1 else "Sentinel"))
+    if len(sys.argv) != 2 or not sys.argv[1].strip():
+        raise SystemExit("Usage: python -m liteharness.prompts <chosen-orchestrator-name>")
+    print(diagnose(sys.argv[1]))

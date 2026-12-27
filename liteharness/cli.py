@@ -4,6 +4,7 @@ LiteHarness CLI — liteharness init|status|send|list|discover
 
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -12,6 +13,7 @@ from importlib import resources
 from pathlib import Path
 
 from . import inbox, config
+from . import roles as _roles
 
 
 def is_inside_litesuite() -> bool:
@@ -39,44 +41,325 @@ def _get_agent_spawn_mode(agent_id: str) -> str | None:
 
 
 
-def _bridge_request(method: str, path: str, body: dict | None = None) -> dict:
+# T919 (the user 2026-09-25): the words every agent reads when its pane is full.
+# ONE constant, so the test asserts exactly what is printed.
+GRID_FULL_MESSAGE = (
+    "SPAWN REFUSED: grid_full — pane {paneId} already shows {count}/{max} terminals, "
+    "the most a human can watch. Do not retry. Ask your leader for a leaf to be freed "
+    "in this pane or for a new panel, then spawn into it. Report this spawn "
+    "error up the chain now: to your leader by inbox, and your leader reports it to the orchestrator."
+)
+
+
+def _split_refusal(split_res: dict, pane: str | None) -> str:
+    """Final placement failure; never suggest retrying uncertain creation."""
+    if split_res.get("error") == "grid_full":
+        return GRID_FULL_MESSAGE.format(
+            paneId=split_res.get("paneId") or pane or "self",
+            count=split_res.get("count", "?"),
+            max=split_res.get("max", "?"),
+        )
+    return (
+        f"Error: split spawn failed — {split_res.get('error', 'no result')}. "
+        "Creation was not retried after this failure; check GET /pty/orphans before retrying."
+    )
+
+
+def _split_request_body(pane: str | None, agent_id: str, direction: str | None) -> dict:
+    """The /canvas/split body for `spawn --split`.
+
+    With no --direction, "direction" is left OUT, not sent as a default: LiteSuite
+    reads a split that names no placement as a new terminal and puts it in the
+    pane's next standard-grid slot (T906). Sending "vertical" here is what made
+    every spawned agent a new column, forever.
+    """
+    body = {"paneId": pane or "self", "agentId": agent_id}
+    if direction:
+        body["direction"] = direction
+    return body
+
+
+def _pane_aliases(panes: list, hidden: list = ()) -> dict[str, str]:
+    """Every id/syncId/mirrorId a pane is known by -> its ACTIVE pane id.
+
+    Zen mode shows `zen-term-N` (mirrorId `canvas-pane-N`) while presence, callers and the
+    grid_full 409 say `canvas-pane-N` or `sync-canvas-pane-N`. Hidden panes only help resolve
+    an alias to its active mirror; a group with no single active pane maps nothing.
+    """
+    groups: list[tuple[set, set]] = []
+    for row, active in [*((p, True) for p in panes), *((h, False) for h in hidden)]:
+        if not isinstance(row, dict):
+            continue
+        names = {v for k in ("id", "syncId", "mirrorId") if isinstance(v := row.get(k), str) and v}
+        actives = {row["id"]} if active and isinstance(row.get("id"), str) else set()
+        for group in [g for g in groups if g[0] & names]:
+            groups.remove(group)
+            names |= group[0]
+            actives |= group[1]
+        groups.append((names, actives))
+    return {name: next(iter(actives)) for names, actives in groups if len(actives) == 1 for name in names}
+
+
+def _place_split(pane: str | None, agent_id: str, direction: str | None,
+                 *, cwd: str, launch: dict | None = None, exclude_panes=()) -> dict:
+    """Place one --split launch, not one per backend.
+
+    `exclude_panes` (plus the comma-separated LITEHARNESS_EXCLUDE_PANES, which a restore
+    sets on its spawn subprocesses) names panes that never receive this split, not even
+    when explicitly requested. Default empty: spawns that name none are unchanged.
+
+    Pane ids resolve through id/syncId/mirrorId aliases to the ACTIVE pane. One placement rule
+    changes for ordinary spawns: a caller whose registry role is orchestrator never falls into its
+    own pane as a default (it lands in an explicit pane, a fleet pane, another pane, or a new one);
+    an explicit request for its own pane is still honoured.
+
+    Context is a snapshot, so only the bridge's pre-creation refusals permit
+    another attempt. An unknown/malformed creation result must never duplicate
+    a seat. Hidden panes are deliberately excluded from this hierarchy.
+    """
+    from urllib.parse import urlencode
+
+    context_path = "/context?" + urlencode({"agentId": agent_id})
+    agents = {}
+    for path in sorted((config.get_root() / "agents").glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(record, dict):
+                agents[path.stem] = record
+        except (OSError, ValueError):
+            continue  # Presence is a preference, never proof of a live pane.
+
+    hidden: list[dict] = []
+
+    def context_panes():
+        try:
+            context = _bridge_request("GET", context_path)
+        except Exception:
+            return None
+        if (not isinstance(context, dict) or context.get("error") or context.get("ok") is False or
+                not isinstance(context.get("activePanes"), list)):
+            return None
+        for p in context["activePanes"]:
+            if not isinstance(p, dict) or not isinstance(p.get("id"), str) or not p["id"]:
+                return None
+            leaves = p.get("leaves", [])
+            if not isinstance(leaves, list) or any(
+                    not isinstance(leaf, dict) or not isinstance(leaf.get("sessionIds", []), list)
+                    for leaf in leaves):
+                return None
+        hidden[:] = [h for h in context.get("hiddenPanes") or [] if isinstance(h, dict)]
+        return context["activePanes"]
+
+    def session_pane(panes, session):
+        if session:
+            for p in panes:
+                if any(session in leaf.get("sessionIds", []) for leaf in p.get("leaves", [])):
+                    return p["id"]
+        return None
+
+    def agent_pane(panes, ident):
+        record = agents.get(ident, {})
+        spatial = record.get("spatial")
+        if not isinstance(spatial, dict):
+            spatial = {}
+        # A drag/merge leaves presence and inherited env stale. The current
+        # terminal view is stronger evidence than either cached pane id.
+        live = session_pane(panes, record.get("canvas_session_id"))
+        if not live and ident == agent_id:
+            live = session_pane(panes, os.environ.get("LITESUITE_CANVAS_SESSION"))
+        return (live or spatial.get("pane_id") or record.get("pane_id") or
+                (os.environ.get("LITESUITE_PANE_ID") if ident == agent_id else None))
+
+    excluded = {p for p in (*exclude_panes, *os.environ.get("LITEHARNESS_EXCLUDE_PANES", "").split(",")) if p}
+
+    def alias_map(panes):
+        return _pane_aliases(panes, hidden)
+
+    def candidates(panes):
+        alias = alias_map(panes)
+
+        def resolve(ident):
+            return alias.get(ident, ident) if isinstance(ident, str) else ident
+        own = resolve(agent_pane(panes, agent_id))
+        # An orchestrator's own pane is its console: it never falls into it as a default
+        # (T0558: 27 restored seats landed in Sentinel's pane). An explicit request still wins.
+        keep_clear = own if _roles.row_role(agents.get(agent_id, {}), "") == "orchestrator" else None
+        explicit = pane
+        if pane == "self":
+            explicit = own
+        elif pane and pane.startswith("self:"):
+            explicit = agent_pane(panes, pane[5:])
+        explicit = resolve(explicit)
+        parent = agents.get(agent_id, {}).get("spawned_by") or os.environ.get("LITEHARNESS_SPAWNED_BY")
+        fleet = [agent_pane(panes, parent)] if parent else []
+        if parent:
+            fleet.extend(agent_pane(panes, ident) for ident, record in agents.items()
+                         if ident != agent_id and record.get("spawned_by") == parent)
+        fleet = [resolve(ident) for ident in fleet]
+        barred = {resolve(ident) for ident in excluded}
+        by_id = {p["id"]: p for p in panes}
+        ordered = []
+        for ident in [explicit, own, *fleet, *by_id]:
+            p = by_id.get(ident) if isinstance(ident, str) else None
+            if not p or ident in ordered or ident in barred or (ident == keep_clear and ident != explicit):
+                continue
+            count = p.get("leafCount", 0)
+            if isinstance(count, int) and 0 < count < 8:
+                ordered.append(ident)
+        if pane and explicit not in ordered:
+            print(f"Split placement: requested pane {pane} is full, missing or has no terminals; "
+                  "falling back to the placement hierarchy.")
+        return ordered
+
+    tried = set()
+    # Refresh once before opening a new panel: a merge may have changed the
+    # destination after discovery. Never attempt the same refused pane twice.
+    for _ in range(2):
+        panes = context_panes()
+        if panes is None:
+            return {"ok": False, "error": "cannot read active panes; nothing was created"}
+        for target in candidates(panes):
+            if target in tried:
+                continue
+            tried.add(target)
+            body = {**_split_request_body(target, agent_id, direction), "cwd": cwd}
+            if launch is not None:
+                body["launch"] = launch
+            result = _bridge_request("POST", "/canvas/split", body)
+            if not isinstance(result, dict):
+                return {"ok": False, "error": "malformed creation response; check GET /pty/orphans"}
+            if (result.get("error") in ("grid_full", "no_terminals", "orchestrator_pane_protected") and result.get("ok") is not True
+                    and not any(result.get(key) for key in ("newSessionId", "newLeafId", "session_id"))):
+                print(f"Split placement: pane {target} refused {result['error']}; "
+                      "falling back to the placement hierarchy.")
+                continue
+            if not result.get("error") and result.get("ok") is not False:
+                session = result.get("newSessionId")
+                if not isinstance(session, str) or not session:
+                    return {"ok": False, "error": "split returned no session id; check GET /pty/orphans"}
+            return {**result, "paneId": target}
+
+    # /pty/create already owns the new-terminal route and takes the same native
+    # launch fields. Claude/Codex start a plain shell, then type only into its
+    # returned session; LiteTUI boots the resolved executable directly.
+    body = {"cwd": cwd, "focus": False}
+    if launch is not None:
+        body.update({k: launch[k] for k in ("shell", "args", "env", "harnessAgentId") if k in launch})
+    print("Split placement: no existing terminal pane has room; opening a new terminal pane.")
+    result = _bridge_request("POST", "/pty/create", body)
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "malformed creation response; check GET /pty/orphans"}
+    session = result.get("session_id")
+    if result.get("error") or result.get("ok") is False:
+        return result
+    if not isinstance(session, str) or not session:
+        return {"ok": False, "error": "new terminal returned no session id; check GET /pty/orphans"}
+    # Creation returns before the renderer mounts its pane. Allow ten seconds
+    # for mounting; discover this exact session before typing into its shell.
+    for _ in range(100):
+        panes = context_panes()
+        if panes is None:
+            break
+        target = session_pane(panes, session)
+        if target:
+            return {**result, "newSessionId": session, "paneId": target, "newPane": True}
+        time.sleep(0.1)
+    running = "the seat may be running; " if launch is not None else ""
+    return {"ok": False, "error": f"pane for created session {session} is not visible; "
+            f"{running}check GET /pty/orphans. Creation was not retried", "session_id": session}
+
+
+def _bridge_token_file() -> str:
+    try:
+        return (Path.home() / ".litesuite" / "bridge-token").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _bridge_request(method: str, path: str, body: dict | None = None,
+                    *, lifecycle_origin: str | None = None, timeout: float = 15) -> dict:
     """Send an authenticated request to the LiteSuite Agent Bridge HTTP server."""
     import urllib.request
     import urllib.error
 
-    token = os.environ.get("LITESUITE_BRIDGE_TOKEN", "")
-    if not token:
-        # Hand-opened sessions have no bridge env — same disk fallback the
-        # hook bridge uses, so canvas ops work from any terminal.
-        try:
-            from pathlib import Path as _Path
-            token = (_Path.home() / ".litesuite" / "bridge-token").read_text(
-                encoding="utf-8"
-            ).strip()
-        except OSError:
-            token = ""
     url = os.environ.get("LITESUITE_BRIDGE_URL", "http://127.0.0.1:7423")
 
-    req = urllib.request.Request(
-        f"{url}{path}",
-        data=json.dumps(body).encode("utf-8") if body else None,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method=method,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
+    def send(token: str) -> tuple[int | None, dict]:
+        req = urllib.request.Request(
+            f"{url}{path}",
+            data=json.dumps(body).encode("utf-8") if body else None,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                **({"X-Seat-Kill-Source": lifecycle_origin,
+                    "X-Seat-Actor-Id": config.get_agent_id()}
+                   if lifecycle_origin else {}),
+            },
+            method=method,
+        )
         try:
-            err_body = json.loads(e.read().decode("utf-8"))
-            return {"ok": False, "error": err_body.get("error", str(e))}
-        except Exception:
-            return {"ok": False, "error": str(e)}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return None, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                err_body = json.loads(e.read().decode("utf-8"))
+                # Keep the whole body: a refusal carries its reason in fields
+                # (T919 grid_full: max, count, paneId), not only in "error".
+                return e.code, {**err_body, "ok": False, "error": err_body.get("error", str(e))}
+            except Exception:
+                return e.code, {"ok": False, "error": str(e)}
+        except Exception as e:
+            return None, {"ok": False, "error": str(e)}
+
+    # Hand-opened sessions have no bridge env — same disk fallback the hook
+    # bridge uses, so canvas ops work from any terminal.
+    env_token = os.environ.get("LITESUITE_BRIDGE_TOKEN", "")
+    status, result = send(env_token or _bridge_token_file())
+    if status == 401 and env_token:
+        # T916-D: a relaunched LiteSuite mints a new token and writes it to
+        # disk, but a seat's env still holds the old one. A 401 did nothing
+        # on the bridge, so retrying ONCE with the file's token is safe.
+        file_token = _bridge_token_file()
+        if file_token and file_token != env_token:
+            status, result = send(file_token)
+    return result
+
+
+def _rename_canvas_seat(session_id: str, name: str) -> str | None:
+    """Reassert the accepted seat name on its actual canvas session.
+
+    A rename failure is cosmetic, but returning its reason lets a subsequent
+    registration/heartbeat retry without launching another terminal.
+    """
+    result = _bridge_request("POST", "/canvas/rename-terminal", {
+        "sessionId": session_id, "title": name,
+    })
+    if result.get("ok"):
+        return None
+    return str(result.get("error") or "canvas rename failed")
+
+
+def _rename_canvas_seat_retrying(session_id: str, name: str, *, attempts: int = 4,
+                                 delay: float = 2.0) -> str | None:
+    """`_rename_canvas_seat`, tried again when the bridge is busy or the renderer is reloading.
+
+    A Claude seat re-asserts its tab at every registration (the SessionStart hook and
+    `register` both carry its canvas session). A LiteTUI seat cannot: it registers without a
+    canvas session id, so the spawner's own rename is the only one it will ever get, and one
+    failed attempt left the tab on the cwd folder name (T0077). Returns the last reason, or None
+    once a rename landed; never raises.
+    """
+    error: str | None = None
+    for attempt in range(attempts):
+        try:
+            error = _rename_canvas_seat(session_id, name)
+        except Exception as exc:  # noqa: BLE001 -- a transport failure is the same cosmetic miss
+            error = f"{type(exc).__name__}: {exc}"
+        if error is None:
+            return None
+        if attempt + 1 < attempts:
+            time.sleep(delay)
+    return error
 
 
 # Hook config filenames bundled in liteharness/hooks_configs/
@@ -278,6 +561,9 @@ def _merge_claude_hooks(settings_path: Path, hook_config: dict) -> bool:
         # 2026-09-04 while proving T350's fix on the real file: the only diff was
         # "\ No newline at end of file". An installer that cannot be run without
         # producing a diff makes its own no-op indistinguishable from a change.
+        # A first-time user may have no .claude directory yet. Create it before
+        # writing hooks, rather than relying on the later status-line installer.
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
         return True
     except Exception as e:
@@ -584,6 +870,39 @@ _INSTALLERS = {
 _SCRIPT_CLIS = {"codex-cli", "copilot-cli"}
 
 
+def cmd_owner_handoff(argv: list[str]) -> None:
+    """`liteharness owner-handoff --memory <dir>`: the owner's rolling self-handoff.
+
+    Validates NOW.md against the template, commits NOW.md and DOMAIN.md with an
+    `Agent-Role: owner` trailer, then prints `/compact` and the reload pointer."""
+    from . import naming, owner
+
+    memory = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--memory" and i + 1 < len(argv):
+            memory = argv[i + 1]
+            i += 2
+        else:
+            print(f"HANDOFF REFUSED: owner-handoff does not know {argv[i]!r}. Usage: "
+                  "liteharness owner-handoff --memory <dir>")
+            sys.exit(2)
+    if not memory:
+        print("HANDOFF REFUSED: --memory <dir> is required. Usage: liteharness owner-handoff --memory <dir>")
+        sys.exit(2)
+    agent_id = config.get_agent_id()
+    try:
+        lines = owner.handoff(memory, agent_id=agent_id, agent_name=naming.get_name(agent_id))
+    except owner.OwnerCommitOutcomeError as exc:
+        print(f"HANDOFF NEEDS INSPECTION: {exc}")
+        sys.exit(2)
+    except owner.OwnerError as exc:
+        print(f"HANDOFF REFUSED: {exc}. Nothing was committed.")
+        sys.exit(2)
+    for line in lines:
+        print(line)
+
+
 def cmd_install_statusline() -> None:
     """Install ONLY the status line into Claude Code settings.json.
 
@@ -757,6 +1076,65 @@ def _known_agent_ids() -> tuple[set[str], str | None]:
     return ids, None
 
 
+def _alias_holders(to: str) -> list[str]:
+    """Agent ids whose record carries `to` as an `id`/`session_id` alias.
+
+    Empty when `to` is itself an agent's own id: that is an address, not an alias.
+    `_known_agent_ids` counts an alias as registered, so without this a send to
+    one is accepted and stored under a name no watcher polls (T0226).
+    """
+    if (config.get_root() / "agents" / f"{to}.json").exists():
+        return []  # an exact id never scans the registry
+    holders: set[str] = set()
+    try:
+        entries = list((config.get_root() / "agents").glob("*.json"))
+    except OSError:
+        return []
+    for f in entries:
+        if f.name.endswith(".tmp"):
+            continue
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - an unreadable record can't be resolved
+            rec = {}
+        own = rec.get("agent_id") if isinstance(rec.get("agent_id"), str) and rec.get("agent_id") else f.stem
+        if to in (f.stem, own):
+            return []
+        if to in (rec.get("id"), rec.get("session_id")):
+            holders.add(own)
+    return sorted(holders)
+
+
+def _record_pid(agent_id: str):
+    try:
+        return json.loads((config.get_root() / "agents" / f"{agent_id}.json").read_text(encoding="utf-8")).get("session_pid")
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def _resolve_alias(to: str, holders: list[str]) -> str:
+    """The one live agent holding the alias `to`; otherwise refuse, nothing sent."""
+    live = [h for h in holders if _agent_record_live(h)]
+    if len(live) == 1:
+        return live[0]
+    if live:
+        detail = f"is held by {len(live)} live agents: {', '.join(live)}"
+        hint = "  Send to one of those ids."
+    else:
+        pids = {_record_pid(h) for h in holders} - {None}
+        current = sorted(f.stem for f in (config.get_root() / "agents").glob("*.json")
+                         if f.stem not in holders and _record_pid(f.stem) in pids and _agent_record_live(f.stem))
+        detail = f"is only recorded by {', '.join(holders)}, which is not live (superseded or exited)"
+        hint = (f"  The current id for that session: {', '.join(current)}." if current
+                else "  No live agent holds it.")
+    print(
+        f"Error: {to!r} is not an agent id; it {detail}. NOTHING WAS SENT.\n{hint}\n"
+        f"  `liteharness discover` lists the live agents.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
 #: How long to wait before asking the registry a second time (T238).
 #: 50 ms is far longer than the window a single `os.replace` leaves open and far
 #: shorter than a human notices. It is a module constant so a test can shrink it
@@ -772,7 +1150,7 @@ def _verify_recipient(
     The registry is a directory of one JSON file per agent, and a watcher
     heartbeat rewrites a record with tmp-write + `os.replace` (hooks.py:270-286).
     A `glob("*.json")` that runs inside that window can come back missing exactly
-    the record being rewritten. REPRODUCED 2026-09-03 (Sentinel, mechanism by
+    the record being rewritten. REPRODUCED 2026-09-03 (the orchestrator, mechanism by
     OpenBolt 6feaf389): 45,103 rewrites against 375,989 reads produced one
     listing short of the rewritten record — and that one listing is enough to
     refuse a send to a LIVE agent with "not registered ... Pass --force", which
@@ -797,6 +1175,92 @@ def _verify_recipient(
     return known, error, to in known
 
 
+#: A sender id this close to a registered one is a TYPO, not a new agent.
+#: Both are the 36-char uuid shape and differ in at most this many positions.
+SENDER_NEAR_MISS_MAX_DIFF = 12
+_UUID_LEN = 36
+
+
+def _require_identity_value(value: str | None, label: str) -> str:
+    """Reject an absent identity or one that is actually the next CLI flag."""
+    if not value or value.startswith("-"):
+        shown = "missing" if not value else repr(value)
+        print(
+            f"Error: {label} must be a non-empty identity, not {shown}.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    return value
+
+
+def _verify_sender(agent_id: str, force: bool = False) -> None:
+    """Refuse every unregistered sender unless explicitly forced (T0285).
+
+    A missing sender gets the same bounded two-read check as a recipient: one
+    listing can miss a heartbeat rewrite. Near matches are recovery hints, not
+    a criterion for refusal. An unverifiable registry still fails open, but
+    warns independently because broadcast skips recipient verification.
+    """
+    if force:
+        return
+    known, registry_error, sender_known = _verify_recipient(agent_id)
+    if registry_error:
+        print(
+            f"Warning: SENDER NOT VERIFIED -- {registry_error}.\n"
+            f"  Sending anyway. This is not a claim that --from {agent_id!r} is registered.",
+            file=sys.stderr,
+        )
+        return
+    if sender_known:
+        return
+
+    near = [
+        candidate
+        for candidate in sorted(known)
+        if len(candidate) == len(agent_id) == _UUID_LEN
+        and sum(a != b for a, b in zip(candidate, agent_id)) <= SENDER_NEAR_MISS_MAX_DIFF
+    ]
+    hint = ""
+    if near:
+        hint = "  Did you mean:\n" + "".join(f"    {candidate}\n" for candidate in near[:3])
+    print(
+        f"Error: --from {agent_id!r} is not registered. NOTHING WAS SENT.\n"
+        f"{hint}"
+        f"  Pass YOUR OWN registered agent id as --from, not a conversation id or another agent's id.\n"
+        f"  If this is your intended identity, register it first with "
+        f"`liteharness register --agent-id <your-id>`.\n"
+        f"  `liteharness discover` lists registered agents.\n"
+        f"  Pass --force if you explicitly intend to send under an unregistered id.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def _not_a_leader_warning(sender_id: str, recipient_id: str) -> str | None:
+    """T918 guard (c), warn only. The orchestrator talks to leaders only (THE LOOP 5),
+    and every seat it starts or restarts is a leader (THE LOOP 2), so an orchestrator
+    addressing a seat whose presence tier is not `leader` is the moment a restart that
+    came back at the wrong tier becomes visible. That is fleet state, not a tool call,
+    which is why it lives here and in `discover`, not in a PreToolUse hook."""
+    agents_dir = config.get_root() / "agents"
+
+    def row(agent_id: str) -> dict:
+        try:
+            return json.loads((agents_dir / f"{agent_id}.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    if _roles.row_role(row(sender_id), "") != "orchestrator":
+        return None
+    target = row(recipient_id)
+    if not target or _roles.row_role(target) == "owner":
+        return None
+    return (f"T918 guard (warn only): {target.get('name') or recipient_id} ({recipient_id}) "
+            f"is role {_roles.row_role(target, 'unknown')!r}, not owner. THE LOOP 2/5: the "
+            "orchestrator talks to owners only; re-spawn a restarted seat with "
+            "`liteharness spawn --split --pane <fleet> --tier owner`.")
+
+
 def cmd_send(
     to: str,
     body: str,
@@ -804,6 +1268,8 @@ def cmd_send(
     from_id: str | None = None,
     thread_id: str | None = None,
     force: bool = False,
+    msg_type: str | None = None,
+    direct: bool = False,
 ) -> None:
     """Send a message to another agent."""
     # `to` is POSITIONAL. Called flag-style (`send --to X --message Y`) it silently
@@ -840,6 +1306,7 @@ def cmd_send(
     #
     # Fails CLOSED on an unknown id and OPEN on an unreadable registry, deliberately:
     # see _known_agent_ids. "broadcast" is a real address that owns no record.
+    alias = None
     if not force and to != "broadcast":
         # Two reads, not one: a single listing can miss a record mid-heartbeat.
         # See _verify_recipient.
@@ -866,8 +1333,14 @@ def cmd_send(
                 file=sys.stderr,
             )
             sys.exit(1)
+        else:
+            # T0226: an alias passes the check above but nothing polls for it.
+            holders = _alias_holders(to)
+            if holders:
+                alias, to = to, _resolve_alias(to, holders)
 
     agent_id = from_id or config.get_agent_id()
+    _verify_sender(agent_id, force=force)
     resolved_thread = thread_id or os.environ.get("LITEHARNESS_THREAD_ID", "") or None
     msg_id = inbox.send(
         from_agent=agent_id,
@@ -877,8 +1350,16 @@ def cmd_send(
         thread_id=resolved_thread,
         cli=config.get_cli(),
         model=config.get_model(),
+        msg_type=msg_type or inbox.DEFAULT_MSG_TYPE,
+        direct=direct,
     )
-    print(f"Sent message {msg_id[:8]} to {to}")
+    # The first line keeps the address the caller typed: `lst inbox` validates its tail.
+    print(f"Sent message {msg_id[:8]} to {alias or to}")
+    if alias:
+        print(f"delivered to {to} (alias {alias})")
+    warning = _not_a_leader_warning(agent_id, to)
+    if warning:
+        print(warning)
 
 
 def cmd_list() -> None:
@@ -894,8 +1375,8 @@ def cmd_list() -> None:
     for msg in messages:
         sender = msg.get("from", "?")
         priority = msg.get("priority", "normal")
-        body = msg.get("body", "")[:80]
-        ts = msg.get("timestamp", "")[:19]
+        body = inbox.message_body(msg)[:80]
+        ts = inbox.message_time(msg)[:19]
         prefix = "[!] " if priority == "urgent" else "    "
         print(f"{prefix}{ts} from {sender}: {body}")
 
@@ -922,7 +1403,7 @@ def cmd_inbox(count: int = 10, agent: str | None = None, all_agents: bool = Fals
             if not all_agents:
                 if me not in (msg.get("to"), msg.get("from")) and msg.get("to") != "broadcast":
                     continue
-            sort_key = msg.get("timestamp") or ""
+            sort_key = inbox.message_time(msg)
             if not sort_key:
                 try:
                     sort_key = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc).isoformat()
@@ -939,8 +1420,8 @@ def cmd_inbox(count: int = 10, agent: str | None = None, all_agents: bool = Fals
         pr = "[!] " if msg.get("priority") == "urgent" else ""
         thread = f" (thread {msg.get('thread_id')})" if msg.get("thread_id") else ""
         out.append("")
-        out.append(f"--- {pr}{(msg.get('timestamp') or '')[:19]} [{dirname}] {msg.get('from', '?')} -> {msg.get('to', '?')}{thread}")
-        out.append(msg.get("body", ""))
+        out.append(f"--- {pr}{inbox.message_time(msg)[:19]} [{dirname}] {msg.get('from', '?')} -> {msg.get('to', '?')}{thread}")
+        out.append(inbox.message_body(msg))
     text = "\n".join(out)
     try:
         print(text)
@@ -949,87 +1430,26 @@ def cmd_inbox(count: int = 10, agent: str | None = None, all_agents: bool = Fals
         sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
 
 
-VALID_TIERS = ("orchestrator", "leader", "worker", "thinker", "reviewer")
-
-# Mirror cmd_discover's DISCOVER_STALE_SECONDS so name-takeover liveness uses the
-# same bar as the live-agent roll call (a holder past this with a dead pid is a ghost).
-_NAME_LIVE_STALE_SECONDS = 600
-
-
-def _superseded_by_later_registration(agent_id: str, data: dict) -> bool:
-    """True if a LATER registration already owns this record's `session_pid`.
-
-    🔴 THE DEFECT THIS ENDS (T141-P). `_dedupe_by_session_pid` has always known this
-    rule — its own docstring says "The existing liveness check cannot catch this:
-    BOTH rows carry the same LIVE pid, so `_pid_alive` is correctly True for each."
-    That sentence describes a real failure and nothing acted on it, so `discover`
-    and `register --takeover` disagreed about the same record.
-
-    ⭐ MEASURED 2026-09-02. A Claude Code session was cleared and a new session
-    started IN THE SAME TERMINAL. Both presence rows carried
-    `session_pid` 446104 and `wt_session` 85c3ba5a — the pid of the LIVE successor.
-    The dead predecessor's own `pid` (267232) and watcher (25660) were both gone,
-    yet `_agent_record_live` returned True, because the only pid it consulted
-    belonged to the agent asking for the name. **The liveness probe was measuring
-    the claimant.** `discover` printed "superseded by a later registration on the
-    same PID" for the very same record in the very same second.
-
-    ⬜ Same rule, one implementation, so the two can no longer drift: a later
-    `registered_at` on the same `session_pid` wins, exactly as the roster decides.
-    """
-    session_pid = data.get("session_pid")
-    if not session_pid:
-        return False  # unknown owner is never grouped — see _dedupe_by_session_pid
-    mine = str(data.get("registered_at") or "")
-    agents_dir = config.get_root() / "agents"
-    try:
-        entries = list(agents_dir.glob("*.json"))
-    except OSError:
-        return False
-    for entry in entries:
-        if entry.stem == agent_id:
-            continue
-        try:
-            other = json.loads(entry.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        if other.get("session_pid") != session_pid or other.get("exited_at"):
-            continue
-        # String compare on the ISO timestamp, the SAME comparison the roster uses.
-        if str(other.get("registered_at") or "") > mine:
-            return True
-    return False
+def _role_doctrine_file(role: str) -> str:
+    """The doctrine file a role reads, in the prompt library. The table is keyed by the file
+    families that predate the rename, so a role is resolved through prompts._family() first."""
+    from . import prompts
+    return prompts.TIER_FILES.get(prompts._family(role), prompts.FALLBACK_TIER_FILE)
 
 
-def _agent_record_live(agent_id: str) -> bool:
-    """True if the agent's presence shows a fresh heartbeat AND an alive owning
-    session_pid AND has not been superseded on that pid. Mirrors cmd_discover so
-    name-takeover never steals a name from a genuinely live agent — only from a
-    dead ghost squatting the registry."""
-    from .hooks import _pid_alive
+VALID_TIERS = _roles.ROLES
+#: T0236-T4: roles that must be given an explicit --cwd on a fresh spawn.
+CWD_REQUIRED_TIERS = _roles.CWD_REQUIRED_ROLES
 
-    path = config.get_root() / "agents" / f"{agent_id}.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return False
-    if data.get("exited_at"):
-        return False
-    try:
-        age = time.time() - datetime.fromisoformat(data.get("last_seen", "")).timestamp()
-    except (ValueError, TypeError):
-        return False
-    if age > _NAME_LIVE_STALE_SECONDS:
-        return False
-    session_pid = data.get("session_pid")
-    if not session_pid:  # orphaned watcher: no immutable owning session = not live
-        return False
-    if not _pid_alive(session_pid):
-        return False
-    # A pid can outlive the agent that registered under it: `/clear` and `/resume`
-    # both reuse the terminal's process. Freshness cannot separate them either —
-    # an orphaned `watch-auto` keeps heartbeating a record whose session is gone.
-    return not _superseded_by_later_registration(agent_id, data)
+# T1027: takeover liveness uses the SAME bar as is_name_taken. It mirrored
+# discover's 600 s roll-call freshness, and so evicted a holder whose pid was
+# ALIVE but quiet for 700 s as a "dead ghost" (measured against a throwaway
+# registry, 2026-09-26). Quiet is not dead; a dead pid is.
+from .naming import NAME_HELD_SECONDS as _NAME_LIVE_STALE_SECONDS  # noqa: E402
+
+
+# Shared with the inbox writer; preserve existing CLI imports/callers.
+from .clerk_route import _agent_record_live, _superseded_by_later_registration  # noqa: E402
 
 
 def _evict_agent_records(agent_id: str) -> str:
@@ -1066,10 +1486,24 @@ def cmd_register(
     canvas_session: str | None = None,
     takeover: bool = False,
     session_pid: int | None = None,
+    thinking_level: str | None = None,
+    backend: str | None = None,
+    spawned_by: str | None = None,
+    strict_identity: bool = False,
 ) -> None:
-    """Update an agent's presence file with correct CLI/model/name/tier/team and spatial info."""
+    """Update presence; strict folder callers refuse rebinding before writes."""
     from . import naming
 
+    agent_id = _require_identity_value(agent_id, "--agent-id")
+    role = _roles.normalize_role(tier) if tier is not None else None
+    if tier is not None and role is None:
+        accepted = ", ".join((*_roles.ROLES, *_roles.ROLE_ALIASES))
+        print(f"Error: invalid role {tier!r}; accepted roles: {accepted}.", file=sys.stderr)
+        sys.exit(2)
+    if strict_identity:
+        from .strict_registration import validate
+        validate(config.get_root(), agent_id=agent_id, name=name, session_pid=session_pid,
+                 backend=backend, model=model, thinking_level=thinking_level, takeover=takeover)
     agents_dir = config.get_root() / "agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
     path = agents_dir / f"{agent_id}.json"
@@ -1078,10 +1512,14 @@ def cmd_register(
     # falls through to `presence = {}` and every field below is then written from
     # the arguments alone — so a torn read silently DROPS tier, model, name,
     # started_at and the spatial block, which is the same demotion the hook path
-    # produced on Sentinel's row (2026-09-02, 14:05Z -> 14:06Z).
+    # produced on the orchestrator's row (2026-09-02, 14:05Z -> 14:06Z).
     from .hooks import _read_presence, _write_json_atomic
 
     presence = _read_presence(path)
+    # For the orchestrator alert below: a first registration and a rename are
+    # events; a heartbeat-style re-register of the same seat is not.
+    was_new = not presence
+    old_name = presence.get("name") if presence else None
     if not presence:
         presence = {"agent_id": agent_id, "started_at": datetime.now(timezone.utc).isoformat()}
 
@@ -1117,14 +1555,27 @@ def cmd_register(
         presence["cli"] = cli
     if model:
         presence["model"] = model
+    # T1025: the level the seat RESOLVED, beside the model it resolved, so the
+    # fleet floor (fleet_policy.verify_seat) and `discover` read the effective value.
+    if thinking_level:
+        presence["thinking_level"] = thinking_level
+    # T1027: the ENGINE the seat resolved (a LiteTUI seat asked for local can be
+    # pinned onto codex), so the floor judges what runs, not what was asked.
+    if backend:
+        presence["backend"] = backend
+    # Only an explicit register flag supplies this edge. Never infer it from a
+    # caller's ambient env; a LiteTUI seat has already consumed its marker.
+    if spawned_by:
+        presence["spawned_by"] = spawned_by
 
-    if tier and tier in VALID_TIERS:
-        presence["tier"] = tier
-    elif tier:
-        print(f"Warning: invalid tier '{tier}', must be one of {VALID_TIERS}. Defaulting to 'worker'.")
-        presence.setdefault("tier", "worker")
-    elif "tier" not in presence:
-        presence["tier"] = "worker"
+    if role:
+        presence.update(_roles.presence_fields(role))
+        if _roles.deprecation_note(tier):
+            print(_roles.deprecation_note(tier), file=sys.stderr)
+    elif "tier" not in presence and "role" not in presence:
+        # No row and no --tier: what this seat was when its session last ended, else the default.
+        from .hooks import _archived_role
+        presence.update(_roles.presence_fields(_archived_role(agent_id) or _roles.DEFAULT_ROLE))
 
     if team:
         presence["team"] = team
@@ -1154,8 +1605,9 @@ def cmd_register(
         presence["canvas_session_id"] = canvas_session
         presence.setdefault("spawn_mode", "canvas")
 
-    # Name handling: override > existing override > generated
-    if name:
+    # A rejected name must not return through this seat's stale presence record.
+    name_refused = False
+    if name and not strict_identity:
         taken_by = naming.is_name_taken(name, exclude_id=agent_id)
         if taken_by and takeover and not _agent_record_live(taken_by):
             backup = _evict_agent_records(taken_by)
@@ -1166,14 +1618,30 @@ def cmd_register(
                 print(f"Warning: name '{name}' is held by LIVE agent {taken_by[:8]} — refusing takeover. Picking a different name.")
             else:
                 print(f"Warning: name '{name}' is already used by {taken_by[:8]}. Picking a different name.")
+            name_refused = True
             name = None
         else:
             naming.set_override(agent_id, name)
 
-    resolved_name = naming.get_name(agent_id)
+    # Strict folder-owned registration reports folder truth directly; legacy
+    # naming overrides are neither another authority nor rewritten by heartbeat.
+    if strict_identity:
+        resolved_name = name
+    elif name_refused:
+        resolved_name = naming.generate_name(agent_id)
+    else:
+        resolved_name = naming.get_name(agent_id)
     presence["name"] = resolved_name
+    # An explicit CLI registration is an identity choice, unlike an automatic
+    # SessionStart registration. Resume may replace only the latter (T363).
+    presence["registration_source"] = "takeover"
+    presence.pop("exited_at", None)
+    if presence.get("status") == "offline":  # T0236: a swept-offline named agent is live again
+        for stale in ("status", "retired_at", "retirement_reason"):
+            presence.pop(stale, None)
+    presence.pop("superseded_by", None)
     now_iso = datetime.now(timezone.utc).isoformat()
-    presence["last_seen"] = now_iso
+    config.stamp_activity(presence, now_iso)
     # Re-registering declares the agent LIVE: clear any recap wind-down flag
     # (a preserved recap_at kept re-registered agents in the 300s fast-purge
     # tier) and anchor recap detection so a stale transcript marker can't
@@ -1188,10 +1656,47 @@ def cmd_register(
     # having no row at all. hooks.py has written atomically since that was found;
     # `liteharness register` never did, and it is invoked by the SessionStart and
     # PostCompact hooks on every seat.
+    from .seat_lifecycle import capture_registration_identity, registration
+    capture_registration_identity(presence)
+    presence.pop("lifecycle_registry_record_id", None)
+    if presence.get('cli') in ('claude', 'claude-code'):
+        presence.setdefault('cwd', os.getcwd())
+        native_id = os.environ.get('CLAUDE_CODE_SESSION_ID') or os.environ.get('CLAUDE_SESSION_ID')
+        if native_id:
+            presence.setdefault('native_session_id', native_id)
+        if os.environ.get('LITEHARNESS_TRANSCRIPT_PATH'):
+            presence.setdefault('transcript_path', os.environ['LITEHARNESS_TRANSCRIPT_PATH'])
+    elif presence.get('cli') == 'litetui' and session_pid and presence.get('session_pid') == int(session_pid):
+        # The seat registering itself (its own live pid) runs in its launch cwd: LiteTUI chdirs to
+        # --cwd at startup and runs this as a child. Overwritten, not defaulted: a resume at another cwd
+        # re-registers the same row. A caller that names no live owner pid says nothing about a cwd.
+        presence['cwd'] = os.getcwd()
     _write_json_atomic(path, presence)
+    registration(presence, "liteharness-cli-register")
+    try:
+        from .claude_identity import record_registered_name
+        # --takeover reaches the resume index too, or it keeps naming the dead holder it was taken from.
+        record_registered_name(presence, takeover=takeover and not name_refused)
+    except (ValueError, OSError) as exc:
+        print(f"Warning: registered but Claude resume index unavailable: {exc}", file=sys.stderr)
+    if presence.get("canvas_session_id"):
+        rename_error = _rename_canvas_seat(str(presence["canvas_session_id"]), resolved_name)
+        if rename_error:
+            print(f"Warning: canvas title for {agent_id} not updated: {rename_error}; retry with register", file=sys.stderr)
+    # Push the arrival to every live orchestrator (the user 2026-09-12): discover
+    # only answers when asked, and a seat that nobody asked about worked for an
+    # hour unseen. Same message shape as any other inbox traffic.
+    from .announce import announce_registration
+    if was_new:
+        announce_registration(presence, event="registered")
+    elif old_name and resolved_name != old_name:
+        announce_registration(presence, event=f"took the name {resolved_name} (was {old_name})")
     team_str = f", team={presence['team']}" if presence.get("team") else ""
     spatial_str = f", pane={pane_id}" if pane_id else ""
-    print(f"Registered agent {agent_id}: cli={presence.get('cli', '?')}, model={presence.get('model', '?')}, tier={presence.get('tier', 'worker')}, name={resolved_name}{team_str}{spatial_str}")
+    print(f"Registered agent {agent_id}: cli={presence.get('cli', '?')}, model={presence.get('model', '?')}, role={_roles.row_role(presence)}, name={resolved_name}{team_str}{spatial_str}")
+    if strict_identity:
+        print("Folder-owned identity: " + json.dumps({key: presence.get(key) for key in
+              ("agent_id", "name", "backend", "model", "thinking_level", "session_pid")}))
 
 
 # Bump when the `patterns` FTS5 column set changes. The table is a pure cache
@@ -1785,6 +2290,42 @@ def cmd_embed_query(
         print(f"  [{marker}] {ts} ({complexity}) {desc}")
 
 
+def _known_pattern_ids(patterns_path: Path) -> set[str]:
+    """Every id a `supersedes` array may legitimately name, under EITHER handle.
+
+    Reads the RAW lines rather than the validated view, deliberately: a
+    retirement target is still a real record when its row trips a schema. The
+    TS reader's own history is the argument -- zod's `.datetime()` rejected this
+    CLI's `+00:00` timestamps, so every Python-written row was silently skipped
+    on read, and a reference check built on that reader would have refused every
+    retirement of a CLI-recorded pattern and called the store empty.
+
+    Historical arrays name task_ids and new ones name pattern_ids (see
+    `_pattern_fts5_query`, which tests both), so both are collected. A check
+    that knows one handle refuses every historical retirement.
+    """
+    ids: set[str] = set()
+    try:
+        with open(patterns_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue   # an unparseable line names nothing
+                if not isinstance(row, dict):
+                    continue
+                for key in ("pattern_id", "task_id"):
+                    val = row.get(key)
+                    if isinstance(val, str) and val:
+                        ids.add(val)
+    except OSError:
+        return ids   # no store yet: nothing can be retired, and the caller says so
+    return ids
+
+
 def _coerce_id_list(value: object, field: str) -> list[str]:
     """Accept a bare id, require a list of ids, refuse anything else LOUDLY.
 
@@ -1914,6 +2455,37 @@ def cmd_record_pattern(
     patterns_dir.mkdir(parents=True, exist_ok=True)
     patterns_path = patterns_dir / "patterns.jsonl"
 
+    # 🔴 T878 — A SUPERSEDES ID IS A REFERENCE, AND NOTHING RESOLVED IT.
+    # `_coerce_id_list` above checks the SHAPE, and its own docstring records
+    # what happens when a shape-valid array names nothing: 47 one-character ids
+    # that "retired NOTHING, while reading back as a perfectly well-formed
+    # list". That fix removed the CAUSE it had seen (a string iterated
+    # character-wise) and never added the PROPERTY it needed, so the same
+    # outcome stayed reachable by a different route — on 2026-09-18 a seat that
+    # could not find the real id typed a plausible UUID
+    # (a7ad9c4e-0000-0000-0000-000000000000) and it was written as a COMPLETED
+    # retirement. The field then reads as satisfied while the record it was
+    # meant to retire stays live beside its own correction.
+    #
+    #     A SHAPE FIX FOR A REFERENCE BUG CLOSES THE ROUTE, NOT THE HOLE.
+    #     A DEAD POINTER IS NOT A CORRUPT FILE. IT IS A WELL-FORMED LIE.
+    if supersedes:
+        missing = [i for i in supersedes
+                   if i not in _known_pattern_ids(patterns_path)]
+        if missing:
+            print(
+                "[record-pattern] REFUSED: supersedes names "
+                f"{len(missing)} id(s) no record in this store carries:\n"
+                f"  {', '.join(missing)}\n"
+                f"  store: {patterns_path}\n"
+                "  A retirement that points at nothing READS AS DONE and retires\n"
+                "  nothing. Copy the id from a `query-patterns` result -- pattern_id,\n"
+                "  or task_id for a historical row -- rather than typing it. If you\n"
+                "  meant to retire nothing, omit --supersedes.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
     # Read the task description from stdin ONLY when the caller opts in with `--task -`.
     # This used to fire whenever --task was merely ABSENT, which deadlocked any caller that
     # spawned us with an inherited stdin pipe it never wrote to and never closed: the read
@@ -1938,10 +2510,77 @@ def cmd_record_pattern(
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         pass
 
-    # Map extended outcomes to the schema's allowed values
-    schema_outcome = outcome
-    if outcome in ("stuck", "unknown", "blocked"):
+    # Map extended outcomes to the schema's allowed values.
+    # ⚠️ NORMALISED FIRST (T884): `Success` and ` success ` were written
+    # VERBATIM before, so a capitalisation slip produced the same unreadable row
+    # as prose did — and under the refusal below it would earn the prose
+    # message, which would read as nonsense for a seven-character value. Case
+    # and surrounding space are not a different ANSWER, they are the same answer
+    # typed by a human.
+    schema_outcome = str(outcome).strip().lower()
+    # The word the caller gave, kept only when it is one this mapping is about to
+    # replace. `unknown` ("not measured yet") and `failure` ("it failed") are
+    # different answers; the stored enum has room for one of them, so the row
+    # carries the other beside it instead of losing it (2026-11-12: a record sent
+    # as `unknown` read back as a plain failure, with no trace of the word).
+    outcome_given = schema_outcome if schema_outcome in ("stuck", "unknown", "blocked") else None
+    if outcome_given:
         schema_outcome = "failure"
+
+    # 🔴 T884 — THE WRITER ACCEPTED WHAT THE READER REFUSES, AND SAID IT HAD
+    # RECORDED ONE. Measured across three stores on 2026-09-18: 1085 rows, 40 of
+    # them unreadable — every one rejected by `readPatterns()` for the same
+    # reason, `outcome: Invalid option: expected one of "success"|"failure"`.
+    # The field held 713-2,253 characters of the pattern's own analysis.
+    #
+    #     A WRITE PATH THAT ACCEPTS WHAT THE READ PATH REFUSES MAKES A RECORD
+    #     THAT EXISTS AND CANNOT BE RECALLED. IT IS WORSE THAN A FAILED WRITE,
+    #     BECAUSE A FAILED WRITE IS VISIBLE.
+    #
+    # ⚠️ AFTER the mapping above, never before: `stuck`/`unknown`/`blocked` are
+    # existing accepted spellings and a refusal that rejected them would be a
+    # regression wearing a tightening's clothes.
+    if schema_outcome not in ("success", "failure"):
+        # TWO WRONG SHAPES WERE MEASURED AND THEY NEED DIFFERENT SENTENCES. A
+        # single generic message leaves the second caller no wiser, and the
+        # second caller was obeying an instruction when they got it wrong.
+        VERIFICATION_WORDS = {
+            "unverified", "verified", "pending", "judgement", "gauntlet", "human",
+        }
+        if schema_outcome in VERIFICATION_WORDS:
+            # ⭐ A DOCUMENTATION DEFECT, NOT A SLIP. The reminder that fires on
+            # every agent turn says a pattern is born `verified:"unverified"` —
+            # a schema fact, not a modifier you choose. Four rows put that word
+            # in `outcome`, the nearest field that would take it.
+            #     AN INSTRUCTION ABOUT A FIELD YOU MUST NOT SET IS AN
+            #     INSTRUCTION TO FIND A FIELD TO SET.
+            print(
+                f"[record-pattern] REFUSED: --outcome is {outcome!r}, which is a\n"
+                "  VERIFICATION state, not an outcome. You do not set verification at\n"
+                "  all: every record is born verified=\"unverified\" and is promoted\n"
+                "  only by an attestation (`verify-pattern`), which carries its own\n"
+                "  evidence. Leave it alone and pass the result of the work instead:\n"
+                "  --outcome success|failure (also accepted: stuck|unknown|blocked,\n"
+                "  which are recorded as failure with the word kept as outcome_given).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        preview = " ".join(str(outcome).split())
+        if len(preview) > 60:
+            preview = preview[:57] + "..."
+        print(
+            f"[record-pattern] REFUSED: --outcome must name the RESULT, not describe it.\n"
+            f"  Got {len(str(outcome))} characters starting {preview!r}.\n"
+            "  That text is the pattern's analysis and it belongs in --task (the\n"
+            "  `approach`/`description` field), which has no length limit and is what\n"
+            "  `query-patterns` searches. `outcome` is one of:\n"
+            "      success | failure        (also stuck|unknown|blocked -> failure,\n"
+            "                                with the word kept as outcome_given)\n"
+            "  Written as-is, this row would be ACCEPTED here and REFUSED by every\n"
+            "  reader — recorded, and unrecallable. 40 such rows already exist.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     entry = {
         # task_id is a GROUPING label, not an identity: unknown-<epoch> ids
@@ -1962,8 +2601,12 @@ def cmd_record_pattern(
 
     if supersedes:
         entry["supersedes"] = supersedes
-    if outcome in ("failure", "stuck"):
-        entry["reason"] = f"Outcome was {outcome}"
+    if outcome_given:
+        # An extra key: readers that know only `outcome` ignore it (the desktop
+        # schema is a plain z.object, which drops unknown keys).
+        entry["outcome_given"] = outcome_given
+    if outcome in ("failure", "stuck") or outcome_given:
+        entry["reason"] = f"Outcome was {outcome_given or outcome}"
     if git_summary:
         entry["description"] = f"{task_desc}\n\nGit diff summary:\n{git_summary}"
 
@@ -1971,7 +2614,42 @@ def cmd_record_pattern(
     with open(patterns_path, "a", encoding="utf-8") as f:
         f.write(line)
 
-    print(f"Recorded pattern: {schema_outcome} for {entry['task_id']}")
+    # 🔴 T884 — THE RECEIPT IS BUILT FROM WHAT WAS WRITTEN, NEVER FROM WHAT WAS
+    # ASKED. This line used to print `outcome`, the caller's own string, so a
+    # prose outcome came back verbatim and read as confirmation.
+    #
+    #     A RECEIPT ASSEMBLED FROM THE REQUEST CONFIRMS THAT YOU WERE HEARD,
+    #     NEVER THAT YOU WERE UNDERSTOOD. An echo cannot disconfirm anything:
+    #     it agrees with whatever was passed, so it reads as validation while
+    #     carrying no information.
+    #
+    # It now reads `entry["outcome"]` — the value on the line that reached the
+    # file — so `stuck` prints as `failure`, which is the normalisation actually
+    # performed, and any future silent mapping shows up here instead of hiding.
+    print(f"Recorded pattern: {entry['outcome']} for {entry['task_id']}")
+    # Same rule for the second line: it reads the key that reached the file, so
+    # it can only appear when the word was really kept. Without it the first
+    # line tells a caller who said `unknown` that a failure was recorded, and
+    # nothing says why.
+    if entry.get("outcome_given"):
+        print(
+            f"  Stored as failure because only success and failure are stored. "
+            f"The word given, {entry['outcome_given']!r}, is kept on the row as outcome_given."
+        )
+
+
+def _scope_note(path: Path, project: str | None) -> str:
+    """Where the command looked, and why it looked there (T365).
+
+    🔴 A REFUSAL THAT NAMES ONLY THE TARGET SENDS THE READER TO AUDIT THE ONE
+    THING THAT WAS ALREADY CORRECT. Both attestation commands default their
+    project to the CWD, so the ordinary mistake — standing in one project while
+    holding an id that came from another — used to be reported as "resolves to
+    0 patterns", with advice to re-check the id. The id is fine; the store is
+    wrong, and nothing in the message said which store was read or how it was
+    chosen. Naming both makes the mismatch visible instead of deducible.
+    """
+    return f"searched {path} (store from {'--project' if project else 'cwd'})"
 
 
 def cmd_verify_pattern(
@@ -1987,7 +2665,7 @@ def cmd_verify_pattern(
 
     One event per state change, append-only, in a SEPARATE file so
     patterns.jsonl stays pattern-only forever. Each level REQUIRES its
-    evidence: human -> evidence_ref (where Ryan/the human approved),
+    evidence: human -> evidence_ref (where the user/the human approved),
     judgement -> delegation_ref (where judgement was delegated),
     gauntlet -> run_id. Resolution targets pattern_id ONLY and FAILS CLOSED
     on zero matches — never a task_id fallback that would knowingly promote
@@ -2029,7 +2707,9 @@ def cmd_verify_pattern(
     if not matches:
         refuse(
             f"'{pattern_id}' resolves to 0 patterns — attestation refused "
-            "(fail closed). task_ids are not attestation targets; take the "
+            f"(fail closed). {_scope_note(patterns_path, project)}; if that is "
+            "not the store you meant, pass --project ROOT. "
+            "task_ids are not attestation targets; take the "
             "Pattern-id from query-patterns output."
         )
     # Exact-id matching cannot resolve to more than one identity; >1 rows here
@@ -2094,7 +2774,9 @@ def cmd_revoke_pattern(
     if not prior:
         refuse(
             f"no verification '{prior_attestation_id}' targeting '{pattern_id}' "
-            "exists — revocation refused (fail closed)"
+            f"exists — revocation refused (fail closed). "
+            f"{_scope_note(attest_path, project)}; if that is not the store you "
+            "meant, pass --project ROOT"
         )
 
     event = {
@@ -2121,7 +2803,8 @@ BOOTSTRAP_HARNESS_SECTION_END = "<!-- End LiteHarness Bootstrap -->"
 BOOTSTRAP_HARNESS_CONTENT = """\
 # LiteHarness — Active
 
-This project uses [LiteHarness](https://litesuite.dev) — a five-tier AI agent orchestration system.
+This project uses [LiteHarness](https://litesuite.dev) — a five-role AI agent orchestration system
+(orchestrator, owner, builder, scout, critic).
 
 `liteharness bootstrap` creates the `.liteharness/` scaffold and an empty `patterns.jsonl`.
 Config and prompt files are optional and are absent on a fresh install — treat a missing
@@ -2140,12 +2823,61 @@ one as "defaults apply", never as an error, and never block on it.
 1. Run `lst run environment` for project context — needs no files, always works
 2. Run `lst run pattern action=query query="<task>"` for relevant history
 3. Read `.liteharness/config.yaml` if it exists
-4. Follow the tier the harness assigned you — **do not assume you are the orchestrator**;
-   spawning, merging and dispatching are orchestrator/leader actions
+4. Follow the role the harness assigned you — **do not assume you are the orchestrator**;
+   spawning, merging and dispatching are orchestrator/owner actions
+5. Every commit you make carries `Agent-Role:` (your role), `Agent-Name:` and `Agent-ID:` trailers
 """
 
 
-def cmd_bootstrap(project_path: str) -> None:
+_BOARD_SYNC_MARKER = "# liteharness-board-sync"
+
+_BOARD_SYNC_BLOCK = """\
+
+# liteharness-board-sync
+# Installed by `liteharness bootstrap`. Moves a card when its Task-id trailer
+# lands on develop. Never fails the commit/merge — the script exits 0 on error.
+if [ -f "scripts/board_sync_post_commit.py" ]; then
+  python scripts/board_sync_post_commit.py || true
+fi
+"""
+
+
+def _install_board_sync_hooks(project: Path, *, skip: bool = False) -> None:
+    """Append the board-sync call to post-commit and post-merge hooks."""
+    print("Step 6: Installing board-sync git hooks...")
+    if skip:
+        print("  Skipped (--no-git-hooks).")
+        return
+
+    board_script = project / "scripts" / "board_sync_post_commit.py"
+    if not board_script.exists():
+        print(f"  Skipped — {board_script.relative_to(project)} not found in this repo.")
+        return
+
+    git_dir = project / ".git"
+    if not git_dir.is_dir():
+        print("  Skipped — not a git repository (.git/ missing).")
+        return
+
+    hooks_dir = git_dir / "hooks"
+    hooks_dir.mkdir(exist_ok=True)
+
+    for hook_name in ("post-commit", "post-merge"):
+        hook_path = hooks_dir / hook_name
+        if hook_path.exists():
+            content = hook_path.read_text(encoding="utf-8")
+            if _BOARD_SYNC_MARKER in content:
+                print(f"  {hook_name}: already installed, skipping.")
+                continue
+            hook_path.write_text(content + _BOARD_SYNC_BLOCK, encoding="utf-8")
+            print(f"  {hook_name}: appended board-sync block.")
+        else:
+            hook_path.write_text("#!/bin/sh\n" + _BOARD_SYNC_BLOCK, encoding="utf-8")
+            hook_path.chmod(0o755)
+            print(f"  {hook_name}: created with board-sync block.")
+
+
+def cmd_bootstrap(project_path: str, *, no_git_hooks: bool = False) -> None:
     """Bootstrap harness for a project (global init + per-project scaffold)."""
     project = Path(project_path).resolve()
     if not project.is_dir():
@@ -2257,7 +2989,11 @@ def cmd_bootstrap(project_path: str) -> None:
             print(f"  Created {filename}")
     print()
 
-    # Step 6: Save version stamp
+    # Step 6: Install board-sync git hooks (post-commit + post-merge)
+    _install_board_sync_hooks(project, skip=no_git_hooks)
+    print()
+
+    # Step 7: Save version stamp
     cfg = config.load()
     cfg["version"] = HARNESS_VERSION
     cfg["last_bootstrap"] = datetime.now(timezone.utc).isoformat()
@@ -2284,18 +3020,93 @@ def cmd_bootstrap(project_path: str) -> None:
 MODEL_ALIASES = {
     # "opus" tracks the CURRENT Opus generation, so spawning with --model opus
     # follows the frontier instead of pinning a superseded release.
-    "opus": "claude-opus-5[1m]",
-    "opus-1m": "claude-opus-5[1m]",
-    "opus-200k": "claude-opus-5",
+    "opus": "claude-opus-5-5[1m]",
+    "opus-1m": "claude-opus-5-5[1m]",
+    "opus-200k": "claude-opus-5-5",
+    "opus-5.5": "claude-opus-5-5[1m]",
     "opus-5": "claude-opus-5[1m]",
     "opus-4.8": "claude-opus-4-8[1m]",
     "opus-4.8-200k": "claude-opus-4-8",
-    "fable": "claude-fable-5",
-    "sonnet": "claude-sonnet-5",
+    "opus-4.6": "claude-opus-4-6[1m]",
+    "opus-4.6-1m": "claude-opus-4-6[1m]",
+    "opus-4.6-200k": "claude-opus-4-6",
+    "fable": "claude-fable-5-1",
+    "fable-5": "claude-fable-5",
+    "fable-5.1": "claude-fable-5-1",
+    "sonnet": "claude-sonnet-5-5",
+    "sonnet-5.5": "claude-sonnet-5-5",
     "sonnet-5": "claude-sonnet-5",
     "sonnet-4.6": "claude-sonnet-4-6",
     "haiku": "claude-haiku-4-5-20251001",
 }
+
+# Regex: a valid Claude Code model id is claude-<family>-<version> optionally
+# with a bracketed context-window suffix like [1m].
+_CLAUDE_MODEL_RE = re.compile(
+    r"^claude-[a-z]+-[\d][\w.-]*(\[\w+\])?$"
+)
+
+
+def _normalize_model_id(model: str) -> str:
+    """Normalise common mis-spellings of Claude model ids.
+
+    The most frequent mistake is writing the context-window suffix with a
+    hyphen (`-1m`) instead of the bracket form (`[1m]`) that the CLI expects.
+    """
+    if model.startswith("claude-") and model.endswith("-1m"):
+        return model[:-3] + "[1m]"
+    return model
+
+
+def _validate_model_id(model: str) -> str:
+    """Resolve alias, normalise, and refuse an id that cannot be valid."""
+    resolved = MODEL_ALIASES.get(model, model)
+    resolved = _normalize_model_id(resolved)
+    if not _CLAUDE_MODEL_RE.fullmatch(resolved):
+        accepted = ", ".join(sorted(MODEL_ALIASES.keys()))
+        raise SystemExit(
+            f"Unknown model: {model!r} (resolved to {resolved!r}).\n"
+            f"  Accepted aliases: {accepted}\n"
+            f"  Or a full Claude model id like: claude-opus-4-6[1m], claude-sonnet-5, claude-fable-5-1\n"
+            f"  Note: use [1m] not -1m for the context-window suffix."
+        )
+    return resolved
+
+
+_SPAWN_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _spawn_defaults() -> tuple[str | None, str | None]:
+    """(model, effort) a Claude spawn uses when the caller names none (T0471).
+
+    `claude` launched without --model boots the model in the user's settings.json, and
+    without --effort its configured level, which is how a fleet silently ran on the most
+    expensive pair. The harness names no model of its own: the operator sets
+    spawn_default_model / spawn_default_effort in the harness config, or
+    LITEHARNESS_SPAWN_MODEL / LITEHARNESS_SPAWN_EFFORT in the environment (which wins).
+    """
+    cfg = config.load()
+
+    def _text(env_name: str, key: str) -> str | None:
+        value = os.environ.get(env_name) or cfg.get(key) or None
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise SystemExit(f"{key} must be a string, got {value!r}.")
+        return value.strip() or None
+
+    model = _text("LITEHARNESS_SPAWN_MODEL", "spawn_default_model")
+    effort = _text("LITEHARNESS_SPAWN_EFFORT", "spawn_default_effort")
+    if effort is not None and effort not in _SPAWN_EFFORTS:
+        raise SystemExit(f"Unknown spawn_default_effort: {effort!r}. Use one of: {', '.join(_SPAWN_EFFORTS)}.")
+    return model, effort
+
+
+def _with_default_effort(additional_args: str | None, effort: str | None) -> str | None:
+    """additional_args with `--effort <default>` in front, unless the caller already chose one."""
+    if not effort or "--effort" in (additional_args or ""):
+        return additional_args
+    return f"--effort {effort} {additional_args or ''}".strip()
 
 
 def _build_claude_cmd(
@@ -2304,13 +3115,22 @@ def _build_claude_cmd(
     additional_args: str | None = None,
     prompt: str | None = None,
     name: str | None = None,
+    use_defaults: bool = True,
 ) -> str:
-    """Build the claude CLI command string with bootstrap instructions."""
-    resolved_model = MODEL_ALIASES.get(model, model) if model else None
+    """Build the claude CLI command string with bootstrap instructions.
+
+    use_defaults=False (an --exec spawn, which never launches claude) skips the T0471
+    configured model and effort, and the note that none is set."""
+    default_model, default_effort = _spawn_defaults() if use_defaults else (None, None)
+    if use_defaults and not model and not default_model:
+        print("  Note: no --model and no spawn_default_model in the harness config: claude will boot "
+              "the model in its own settings.json.")
+    resolved_model = _validate_model_id(model or default_model) if (model or default_model) else None
+    additional_args = _with_default_effort(additional_args, default_effort)
 
     bootstrap = (
         "MANDATORY FIRST STEPS: "
-        "1) Run /liteharness to load the harness skill. "
+        "1) Run /liteharness:ls-liteharness to load the harness skill. "
         "2) Register yourself: python -m liteharness.cli register --agent-id <YOUR-AGENT-ID> --cli claude-code --model <your-model>"
     )
     if name:
@@ -2379,21 +3199,21 @@ def _generate_bootstrap(
     # a --tier leader canvas spawn got the WORKER preamble and measurably ran
     # the wrong doctrine until corrected. Until the bridge forwards env, the
     # brief is the only post-boot channel that reliably arrives.
-    spawn_tier = context_env.get("LITEHARNESS_TIER", "").strip()
-    if spawn_tier and spawn_tier != "worker":
-        lines.append(f"YOUR TIER: {spawn_tier.upper()}.")
+    spawn_tier = _roles.env_role(context_env)
+    if spawn_tier and spawn_tier != _roles.DEFAULT_ROLE:
+        lines.append(f"YOUR ROLE: {spawn_tier.upper()}.")
         lines.append(
-            f"If your injected '## Tier Preamble' header says a DIFFERENT tier "
+            f"If your injected '## Tier Preamble' header says a DIFFERENT role "
             f"(canvas-spawn delivery gap), your real doctrine is "
-            f"resources/liteharness-plugin/prompts/preambles/{spawn_tier}-preamble.md "
-            f"(orchestrator: orchestrator-role.md, same prompts dir) — READ IT "
+            f"{_role_doctrine_file(spawn_tier)} "
+            f"in the harness prompts dir — READ IT "
             f"BEFORE acting; it overrides the injected one."
         )
 
     # Cognitive architecture — carried IN THE BRIEF for the same reason as tier:
     # the canvas fallback path does not forward context_env, so the hook-side
     # injection (LITEHARNESS_COGNITIVE_FILE) never fires there. A polymath that
-    # boots without its architecture is just an Opus with a name (RULING, Ryan
+    # boots without its architecture is just an Opus with a name (RULING, the user
     # 2026-08-07: polymaths spawned MUST read their respective prompts).
     cog_file = context_env.get("LITEHARNESS_COGNITIVE_FILE", "").strip()
     if cog_file:
@@ -2445,7 +3265,7 @@ def _generate_bootstrap(
 
     lines.append("")
     lines.append("## Mandatory Startup")
-    lines.append("1) Run /liteharness to load the harness skill.")
+    lines.append("1) Run /liteharness:ls-liteharness to load the harness skill.")
     reg_line = f"2) Register: python -m liteharness.cli register --agent-id <YOUR-AGENT-ID> --cli claude-code --model {resolved_model or 'unknown'}"
     if name:
         reg_line += f' --name "{name}"'
@@ -2453,7 +3273,7 @@ def _generate_bootstrap(
     lines.append("3) Start inbox monitor: Monitor({ description: \"LiteHarness inbox\", persistent: true, timeout_ms: 3600000, command: \"python -m liteharness.hooks watch --agent-id <YOUR-AGENT-ID>\" })")
 
     # Role-based memory injection
-    tier = context_env.get("LITEHARNESS_TIER", "worker")
+    tier = _roles.env_role(context_env, _roles.DEFAULT_ROLE)
     project = os.path.basename(target_dir)
     try:
         from liteharness.rag.engine import litesuite_rag as _rag
@@ -2502,6 +3322,96 @@ _SPAWN_NUDGE = (
 )
 
 
+def _claude_json_path() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+
+
+def _git_root(path: str) -> str | None:
+    p = Path(path)
+    for d in (p, *p.parents):
+        if (d / ".git").exists():  # a dir in a clone, a file in a worktree
+            return str(d)
+    return None
+
+
+def _ensure_folder_trusted(target_dir: str, check_only: bool = False) -> str | None:
+    """Make sure a claude launched in target_dir will not stop on the folder
+    trust menu, which it never leaves and so never registers (T916 item 5).
+
+    Claude Code 2.1.282 (function Sb in the binary) walks up from the cwd for
+    projects[<path>].hasTrustDialogAccepted but STOPS at the folder's git root,
+    so every worktree and nested repo prompts even with a workspace root trusted.
+    Keys use forward slashes (lF).
+
+    Returns None when the launch is safe, else the refusal to print. Trust is
+    only EXTENDED from a folder the human already trusted (an ancestor); a
+    folder with no trusted ancestor is refused, never trusted on their behalf.
+    The write takes Claude's own lock (proper-lockfile: mkdir <file>.lock) and
+    re-reads under it, so a live seat's save either lands before ours (and we
+    keep it) or re-reads ours after (its saver re-reads under the same lock).
+
+    check_only: return the refusal, if any, and write nothing. Used before a
+    --worktree exists, with the path it will have (fix cycle 1, F-2).
+    """
+    def key(p: str) -> str:
+        return p.replace("\\", "/")
+
+    cfg = _claude_json_path()
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"SPAWN REFUSED: cannot read {cfg} to check folder trust ({exc}). Nothing was spawned."
+    trusted = {key(k) for k, v in (data.get("projects") or {}).items()
+               if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
+    target = Path(target_dir)
+    root = _git_root(target_dir)
+    for d in (target, *target.parents):  # Claude's own walk, bounded by the git root
+        if key(str(d)) in trusted:
+            return None
+        if root is not None and str(d) == root:
+            break
+    # F-1 ruling (the orchestrator 4d80ce96): a drive root (C:/) and the home dir are
+    # NOT trust sources. Trusting C:/ once would otherwise extend to every
+    # folder on the drive. Only a trusted PROJECT-level ancestor counts.
+    not_sources = {key(target.anchor), key(str(Path.home()))}
+    if not any(key(str(d)) in trusted and key(str(d)) not in not_sources for d in target.parents):
+        return (f"SPAWN REFUSED: {target_dir} is not a trusted folder and no project folder "
+                "above it is either (a drive root or your home folder does not count). "
+                "The seat would sit on Claude's trust menu and never register. Open claude "
+                "there once and accept the trust prompt yourself, or spawn under a project "
+                "folder you already trust. Nothing was spawned.")
+    if check_only:
+        return None
+    new_key = key(root or target_dir)
+    lock = cfg.with_name(cfg.name + ".lock")
+    tmp = cfg.with_name(f"{cfg.name}.liteharness-{os.getpid()}.tmp")
+    for _ in range(50):  # ~10s, Claude's own retry budget is similar
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            time.sleep(0.2)
+    else:
+        return (f"SPAWN REFUSED: {lock} stayed held for 10s, so {new_key} could not be "
+                "trusted safely. Nothing was spawned; try again.")
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))  # re-read under the lock
+        entry = data.setdefault("projects", {}).setdefault(new_key, {"allowedTools": []})
+        entry["hasTrustDialogAccepted"] = True
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, cfg)
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"SPAWN REFUSED: could not trust {new_key} in {cfg} ({exc}). Nothing was spawned."
+    finally:
+        tmp.unlink(missing_ok=True)
+        try:
+            os.rmdir(lock)
+        except OSError:
+            pass
+    print(f"  Trusted {new_key} for Claude (a folder above it was already trusted).")
+    return None
+
+
 def _write_spawn_brief(bootstrap: str):
     """Persist the bootstrap as a one-shot brief file for SessionStart injection.
 
@@ -2536,7 +3446,141 @@ def _wait_brief_consumed(brief_path, timeout: float) -> bool:
     return not brief_path.exists()
 
 
-def _deliver_prompt(write_fn, read_fn, brief_path, nudge: str, fallback: str, boot_timeout: float) -> str:
+def _find_spawned_presence(key: str, value: str) -> str | None:
+    """The agent id whose presence carries `key == value` — a token only THIS
+    spawn minted (canvas_session_id for a split, provisional_id for pty).
+    Never time or name: those match whoever else registered in the window."""
+    if not value:
+        return None
+    for p in (config.get_root() / "agents").glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if isinstance(data, dict) and str(data.get(key) or "") == value:
+            return p.stem
+    return None
+
+
+def _turn_seen_since(key: str, value: str, t0: float) -> bool:
+    """True once the seat whose presence carries `key == value` stamped
+    turn_seen_at (its UserPromptSubmit/PostToolUse hook) at or after t0."""
+    for p in (config.get_root() / "agents").glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if str(data.get(key) or "") != value or not data.get("turn_seen_at"):
+                continue
+            if datetime.fromisoformat(data["turn_seen_at"]).timestamp() >= t0:
+                return True
+        except (json.JSONDecodeError, OSError, ValueError, TypeError, AttributeError):
+            continue
+    return False
+
+
+def _resumed_id(additional_args: str | None) -> str | None:
+    """The session id a `--resume <id>` in the extra claude args names, if any.
+    A bare --resume (the picker) and --continue name none."""
+    m = re.search(r"--resume(?:=|\s+)([0-9A-Za-z][0-9A-Za-z-]{7,})", additional_args or "")
+    return m.group(1) if m else None
+
+
+def _registered_since(agent_id: str, since: datetime) -> bool:
+    """True once agents/<id>.json carries a registered_at at or after `since`.
+    register_presence rebuilds registered_at on EVERY registration (startup,
+    resume, compact), so the pre-restart row never counts."""
+    try:
+        data = json.loads((config.get_root() / "agents" / f"{agent_id}.json").read_text(encoding="utf-8"))
+        return datetime.fromisoformat(str(data.get("registered_at"))) >= since
+    except (json.JSONDecodeError, OSError, ValueError, TypeError):
+        return False
+
+
+OWNED_RUNTIME_WAIT_SECONDS = 90.0
+
+
+def _owned_runtime_owner_live(agent_id: str, row: dict) -> bool:
+    # Legacy name-holding liveness is permissive when process birth is unknown.
+    # An executable launch receipt must fail closed on that same uncertainty.
+    try:
+        import psutil
+        pid, recorded = row.get('session_pid'), row.get('session_process_started_at')
+        if type(pid) is not int or pid <= 0 or type(recorded) not in (int, float) or recorded <= 0:
+            return False
+        return (psutil.Process(pid).create_time() * 1000 == recorded
+                and _agent_record_live(agent_id))
+    except Exception:
+        return False
+
+
+def _owned_runtime_receipt(agent_id: str, session_id: str, since: datetime) -> str | None:
+    """Read back one exact new runtime; policy agreement is a separate proof."""
+    try:
+        records = []
+        for path in (config.get_root() / 'agents').glob('*.json'):
+            row = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(row, dict):
+                return 'Malformed presence while inspecting exact runtime'
+            if row.get('canvas_session_id') == session_id:
+                records.append((path.stem, row))
+        # Direct LiteTUI launches receive a leaf id, but the native PTY id is
+        # minted after their environment is built. Accept a missing link only
+        # with exact native process ancestry below; never replace a wrong link.
+        unlinked = False
+        if not records:
+            row = json.loads((config.get_root() / 'agents' / f'{agent_id}.json').read_text(encoding='utf-8'))
+            if row.get('agent_id') == agent_id and not row.get('canvas_session_id'):
+                records = [(agent_id, row)]
+                unlinked = True
+        if len(records) != 1 or records[0][0] != agent_id or records[0][1].get('agent_id') != agent_id:
+            return 'Exact session registration is absent, foreign or ambiguous'
+        if not _registered_since(agent_id, since) or not _owned_runtime_owner_live(agent_id, records[0][1]):
+            return 'Exact runtime owner is stale, exited or PID-reused'
+        response = _bridge_request('GET', '/pty/list')
+        if (not isinstance(response, dict) or response.get('error') or response.get('ok') is False
+                or not isinstance(response.get('sessions'), list)
+                or any(not isinstance(row, dict) for row in response['sessions'])):
+            return 'Current native sessions are unreadable'
+        matches = [row for row in response['sessions'] if row.get('id') == session_id]
+        if len(matches) != 1 or matches[0].get('harnessAgentId') != agent_id:
+            return 'Exact new native session is absent, foreign or ambiguous'
+        if unlinked:
+            from .process_ancestry import process_ancestry
+            native_pid = matches[0].get('pid')
+            # Prove the path through this exact launcher, not its unrelated
+            # parents: an exited/inaccessible ancestor above it cannot negate
+            # an otherwise live, birth-ordered owner-to-launcher path.
+            if (not isinstance(native_pid, int) or isinstance(native_pid, bool) or native_pid <= 0
+                    or not process_ancestry(records[0][1].get('session_pid'), stop_at=native_pid)):
+                return 'Exact native session does not own the registered process'
+        # Both transport and OS inspection can yield. Re-read registration and
+        # liveness after the native read so an exit during inspection is not success.
+        current = json.loads((config.get_root() / 'agents' / f'{agent_id}.json').read_text(encoding='utf-8'))
+        identity = ('agent_id', 'canvas_session_id', 'session_pid', 'registered_at',
+                    'session_process_started_at', 'model', 'backend', 'thinking_level')
+        if (any(current.get(key) != records[0][1].get(key) for key in identity)
+                or not _owned_runtime_owner_live(agent_id, current)):
+            return 'Runtime registration changed or owner exited during inspection'
+        holders = [json.loads(path.read_text(encoding='utf-8'))
+                   for path in (config.get_root() / 'agents').glob('*.json')]
+        if sum(row.get('canvas_session_id') == session_id for row in holders) != (0 if unlinked else 1):
+            return 'Exact runtime became ambiguous during inspection'
+        return None
+    except Exception as exc:
+        return f'Runtime evidence unavailable: {type(exc).__name__}'
+
+
+def _wait_owned_runtime(agent_id: str, session_id: str, since: datetime) -> str | None:
+    deadline = time.monotonic() + OWNED_RUNTIME_WAIT_SECONDS
+    while True:
+        why = _owned_runtime_receipt(agent_id, session_id, since)
+        if why is None:
+            return None
+        if time.monotonic() >= deadline:
+            return f'Owned runtime unverified for exact session {session_id}: {why}; inspect, do not relaunch'
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+
+
+def _deliver_prompt(write_fn, turn_seen, brief_path, nudge: str, fallback: str, boot_timeout: float) -> str:
     """Wake a freshly spawned session and confirm its first turn actually started.
 
     The old design typed the full multi-line bootstrap into the TUI blind after
@@ -2545,9 +3589,11 @@ def _deliver_prompt(write_fn, read_fn, brief_path, nudge: str, fallback: str, bo
     Now:
       1. Wait for the SessionStart hook to consume the brief file — guaranteed
          context injection; ANY subsequent wake-up carries the brief with it.
-      2. Type a one-line nudge (retry-safe, unlike an 8KB multi-line brief).
-      3. Confirm a turn started ("esc to interrupt" in the terminal tail);
-         retype up to 3 times.
+      2. Type a one-line nudge ONCE.
+      3. Confirm the turn by the seat's own hook stamp (`turn_seen()`, the
+         presence turn_seen_at). Retries press Enter only, never the text:
+         T916 item 3, the tail-read check never saw a running turn, so the
+         nudge was retyped 3x into a turn that was already working.
       4. Brief never consumed (env not forwarded / stale hooks) → fall back to
          typing the full bootstrap, same verify loop.
 
@@ -2557,36 +3603,938 @@ def _deliver_prompt(write_fn, read_fn, brief_path, nudge: str, fallback: str, bo
         payload, label = nudge, "nudge (brief injected via SessionStart)"
     else:
         payload, label = fallback, "full bootstrap typed (brief NOT consumed — bridge env not forwarded?)"
-    import re as _re
-
-    def _turn_active(tail: str) -> bool:
-        # The TUI's busy render varies by version/state: some builds show
-        # "esc to interrupt", current ones show a spinner line like
-        # "✻ Elucidating… (27s · ↓ 1.8k tokens)" (verb is randomized — match
-        # the stable timer/token grammar, not the word).
-        low = tail.lower()
-        if "esc to interrupt" in low or "· ↓ " in tail:
-            return True
-        return bool(_re.search(r"\(\d+s ·", tail))
 
     for attempt in range(1, 4):
         try:
-            write_fn(payload)
+            write_fn(payload if attempt == 1 else "")  # a retry is Enter only
         except Exception as exc:
             return f"FAILED to write {label}: {exc}"
         deadline = time.time() + 8
         while time.time() < deadline:
-            try:
-                tail = read_fn()
-            except Exception:
-                tail = ""
-            if _turn_active(tail):
-                return f"{label}; turn confirmed on attempt {attempt}"
+            if turn_seen():
+                return f"{label}; turn confirmed on attempt {attempt} (hook stamp)"
             time.sleep(1.0)
     return (
-        f"UNVERIFIED — {label} typed 3x, no turn observed. "
-        f'Wake it manually: liteharness send-input <agent-id> "go"'
+        f"UNVERIFIED — {label} typed once, Enter pressed twice more, and the seat's "
+        f"hooks never stamped a turn. Wake it manually: liteharness send-input <agent-id> \"go\""
     )
+
+
+# (flag, cmd_spawn kwarg, takes a value, help). The parser AND `spawn --help`
+# read this one table, so the usage cannot drift from what is accepted.
+SPAWN_FLAGS: tuple[tuple[str, str, bool, str], ...] = (
+    ("--split", "split_mode", False, "fill your own, fleet, then other active terminal panes (max 8); new pane only when none fits"),
+    ("--cli", "spawn_cli", True, "claude | litetui | codex (default claude; codex needs --split, --model, --thinking-level)"),
+    ("--pane", "split_pane", True, "preferred pane; full, missing or nonterminal panes fall through the hierarchy"),
+    ("--direction", "split_direction", True, "vertical | horizontal (default: next grid slot)"),
+    ("--pty", "pty_mode", False, "spawn headless via the ConPTY daemon"),
+    ("--exec", "exec_cmd", True, "with --pty: run this command instead of claude"),
+    ("--model", "model", True, "model id"),
+    ("--cwd", "cwd", True, "working directory (default: yours)"),
+    ("--worktree", "worktree", False, "create a git worktree for the seat"),
+    ("--permission-mode", "permission_mode", True, "claude --permission-mode"),
+    ("--prompt", "prompt", True, "the brief"),
+    ("--system-prompt-file", "system_prompt_file", True, "fresh or offline owned LiteTUI --resume: absolute UTF-8 file replacing the role body; actual tier remains authoritative; live and legacy targets refuse"),
+    ("--name", "name", True, "the seat's name"),
+    ("--tier", "tier", True, "role: orchestrator | owner | builder | scout | critic (old tier words are accepted, deprecated)"),
+    ("--cognitive", "cognitive", True, "cognitive architecture (default: tried from --name)"),
+    ("--team", "team", True, "team"),
+    ("--thread-id", "thread_id", True, "thread id"),
+    ("--workspace-id", "workspace_id", True, "workspace id"),
+    ("--project-id", "project_id", True, "project id"),
+    ("--resume", "resume_agent_id", True, "resume a named Claude Code or LiteTUI seat (or LiteTUI agent id) with --split; a live seat is messaged, never closed"),
+    ("--convo", "resume_convo_id", True, "conversation id; overrides LiteTUI lookup, must match a named Claude seat"),
+    ("--kill-old", "kill_old", False, "close the old seat before resuming (requires --resume)"),
+    ("--backend", "backend", True, "LiteTUI backend for fresh spawn or resume override"),
+    ("--thinking-level", "thinking_level", True, "LiteTUI thinking level for fresh spawn or resume override"),
+    ("--start-server", "start_server", False, "fresh --cli litetui only: forward explicit server-start consent"),
+    ("--model-path", "model_path", True, "fresh --cli litetui only: model/artifact path forwarded unchanged; F: is storage, never a load source"),
+    ("--takeover", "takeover", False, "fresh LiteTUI spawn only: take a name already in names.json (default: refused; resume it instead)"),
+    ("--spawned-by", "spawned_by", True, "explicit requesting agent id (fresh or resumed spawn)"),
+    ("--args", "additional_args", True, "extra arguments appended to the claude command"),
+    ("--new-window", "new_window", False, "accepted for old callers; has no effect"),
+    ("--owner", "owner_title", True, "boot a standing owner named TITLE from --memory (--cli claude or litetui; role owner). For a LiteTUI successor, --takeover bypasses only the saved-name refusal; a live or uninspectable owner still refuses before launch. It never closes the old seat: its presence/inbox id remains until it exits; messages to that id are not delivered once closed. Peers must address the owner by NAME or learn the new id"),
+    ("--memory", "memory_dir", True, "with --owner: the folder holding SOUL.md, DOMAIN.md and NOW.md; for litetui an absolute existing directory in a git repository (LiteTUI injects the files itself)"),
+)
+
+
+def _spawn_usage() -> str:
+    lines = ["Usage: liteharness spawn [options]", ""]
+    for flag, _kw, takes, text in SPAWN_FLAGS:
+        lines.append(f"  {flag + (' VALUE' if takes else ''):<24} {text}")
+    lines.append(f"  {'-h, --help':<24} print this and exit (spawns nothing)")
+    return "\n".join(lines)
+
+
+def _parse_spawn_args(argv: list[str]) -> dict:
+    """argv after `spawn` -> cmd_spawn kwargs. Refuses anything it does not
+    understand: the old loop ended in `else: i += 1`, so `spawn --help`
+    skipped the flag and spawned a real seat (T916 item 1)."""
+    table = {flag: (kw, takes) for flag, kw, takes, _ in SPAWN_FLAGS}
+    if "-h" in argv or "--help" in argv:
+        # Checked before parsing so a --help anywhere wins over a bad flag,
+        # but only where it is a flag, not a value (--prompt "--help").
+        i = 0
+        while i < len(argv):
+            if argv[i] in ("-h", "--help"):
+                print(_spawn_usage())
+                sys.exit(0)
+            i += 2 if table.get(argv[i], (None, False))[1] else 1
+    kwargs: dict = {}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg not in table:
+            print(f"Error: spawn does not know {arg!r}. Nothing was spawned.\n"
+                  f"Run `liteharness spawn --help` for the flags it accepts.")
+            sys.exit(2)
+        kw, takes = table[arg]
+        if not takes:
+            kwargs[kw] = True
+            i += 1
+            continue
+        if i + 1 >= len(argv) or argv[i + 1] in table:
+            print(f"Error: {arg} needs a value. Nothing was spawned.")
+            sys.exit(2)
+        kwargs[kw] = argv[i + 1]
+        i += 2
+    return kwargs
+
+
+_UNGOVERNED_CODEX_CLI = (
+    "SPAWN REFUSED: FLEET FLOOR: codex floor: not verified (T0088-A). The codex CLI can carry a model "
+    "and -c model_reasoning_effort, but nothing yet proves which rollout is this seat's, so the level "
+    "it ran cannot be verified. Launch codex through LiteTUI (litetui --backend codex --model M "
+    "--thinking-level T, at or above the floor). Nothing was spawned."
+)
+
+_CODEX_NOT_MARKABLE = (
+    "SPAWN REFUSED: FLEET FLOOR: this codex command cannot be given a spawn marker unambiguously "
+    "(it needs codex itself, known options only, no shell metacharacter, and no prompt or subcommand "
+    "already present), so which rollout is this seat's could not be proven; see T0088-A. Nothing was spawned."
+)
+#: How long a codex seat gets to write the marker message and start its first turn.
+CODEX_VERIFY_WAIT = 120
+
+_EFFORT_FLAGS = ("--thinking-level", "--effort", "--reasoning-effort", "--thinking")
+_PI_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh")
+
+
+def _exec_request(model: str | None, exec_cmd: str) -> tuple[str | None, str | None, str | None, str | None]:
+    """(program, backend, model, thinking) an --exec command line asks for, where
+    program is litetui, codex or None. DORMANT (T0088): no spawn path calls this yet;
+    T0088-A wires it, with fleet_policy.verify_codex_rollout, once a codex seat can be
+    tied to its own rollout. Each CLI carries its own level: litetui --thinking-level,
+    copilot --effort/--reasoning-effort, pi --thinking or a `provider/id:level` model,
+    codex `-c model_reasoning_effort=<level>` (last wins; read off the raw line because
+    the quotes around the value split its tokens)."""
+    tokens = [t for t in re.split(r"[\s\"']+", exec_cmd) if t]
+    stems = [re.split(r"[\\/]", t)[-1].split(".")[0].lower() for t in tokens]
+    at = next((i for i, stem in enumerate(stems) if stem in ("litetui", "codex")), None)
+    program = stems[at] if at is not None else None
+    backend = thinking = None
+    args = tokens[at + 1:] if at is not None else tokens
+    for flag, value in zip(args, args[1:]):
+        if flag == "--backend":
+            backend = value
+        elif flag in ("--model", "-m"):
+            model = value
+        elif flag in _EFFORT_FLAGS:
+            thinking = value
+    efforts = re.findall(r"model_reasoning_effort\s*=\s*[\"']?([\w-]+)", exec_cmd)
+    if efforts:
+        thinking = efforts[-1]
+    if model and program != "litetui":
+        model = model.rsplit("/", 1)[-1]  # pi and copilot take provider/id
+        head, _, tail = model.rpartition(":")
+        if head and tail in _PI_LEVELS:  # pi's id:level shorthand
+            model, thinking = head, thinking or tail
+    return program, backend, model, thinking
+
+
+def _spawn_exec_request(model: str | None, exec_cmd: str) -> tuple[str, str | None, str | None, str | None]:
+    """Read the program, not mentions in arguments. Unwrap only known launchers.
+
+    Non-POSIX splitting keeps Windows path backslashes and quoted prompt arguments.
+    Shell wrappers may quote their entire command; only that command is re-tokenized.
+    This is not a shell interpreter (arbitrary scripts are not inferred as seats).
+    """
+    import shlex
+
+    tokens = shlex.split(exec_cmd, posix=False)
+    while tokens:
+        tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in tokens]
+        program = re.split(r"[\\/]", tokens[0])[-1].split(".")[0].lower()
+        flag = tokens[1].lower() if len(tokens) > 1 else ""
+        if program in ("python", "python3", "py") and flag == "-m":
+            tokens = tokens[2:]
+        elif ((program == "cmd" and flag in ("/c", "/k"))
+              or (program in ("pwsh", "powershell") and flag in ("-c", "-command"))
+              or (program in ("bash", "sh") and flag == "-c")):
+            tokens = tokens[2:]
+            if len(tokens) == 1:
+                # A quoted seat executable path (possibly containing spaces)
+                # is already one program token, not a quoted command to split.
+                executable = re.split(r"[\\/]", tokens[0])[-1].lower()
+                if executable not in ("litetui", "litetui.exe", "codex", "codex.exe"):
+                    tokens = shlex.split(tokens[0], posix=False)
+        else:
+            break
+    else:
+        program = ""
+    backend = thinking = None
+    args = tokens[1:]
+    for flag, value in zip(args, args[1:]):
+        if flag == "--backend":
+            backend = value
+        elif flag in ("--model", "-m"):
+            model = value
+        elif flag == "--thinking-level":
+            thinking = value
+    if program == "litetui" and not backend and not model:
+        backend = "codex"  # otherwise the saved settings / pin would decide
+    return program, backend, model, thinking
+
+
+def _spawn_floor_refusal(model: str | None, exec_cmd: str | None) -> str | None:
+    """T1025 pre-launch floor; T0085 judges only the program and known wrappers.
+
+    LiteTUI also gets a post-launch check of its joined presence. The codex CLI,
+    or any other non-LiteTUI program on a governed model, stays refused (T0088-A).
+    """
+    from . import fleet_policy
+    if not exec_cmd:
+        return fleet_policy.gate(None, model, None)
+    try:
+        program, backend, model, thinking = _spawn_exec_request(model, exec_cmd)
+    except ValueError as exc:
+        return f"SPAWN REFUSED: invalid --exec command: {exc}"
+    if program == "litetui":
+        return fleet_policy.gate(backend, model, thinking)
+    try:
+        policy = fleet_policy.load()[0]
+    except fleet_policy.PolicyError as exc:
+        return f"SPAWN REFUSED: {exc}"
+    if program == "codex" or fleet_policy.floor_for(policy, backend, model):
+        return _UNGOVERNED_CODEX_CLI
+    return None
+
+
+_PTY_VERIFY_WAIT = 90
+
+
+def _verify_pty_seat(provisional_id: str, root: Path, *, backend: str | None,
+                     model: str | None, thinking: str | None) -> str | None:
+    """One bounded wait for the join AND the effective execution report."""
+    from . import fleet_policy
+
+    deadline = time.monotonic() + _PTY_VERIFY_WAIT
+    while True:
+        seats = []
+        for path in (root / "agents").glob("*.json"):
+            if path.stem == provisional_id:
+                continue  # the spawner's placeholder is not the seat's report
+            try:
+                row = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (isinstance(row, dict) and row.get("provisional_id") == provisional_id
+                    and row.get("agent_id") == path.stem):
+                seats.append(path.stem)
+        if len(seats) > 1:
+            return f"SEAT FAILED JOIN: multiple seats claim {provisional_id}. Unverified is refused."
+        remaining = max(0, deadline - time.monotonic())
+        if seats:
+            return fleet_policy.verify_seat(seats[0], root, wait=remaining, backend=backend,
+                                            expect_model=model, expect_thinking=thinking, clock=time.monotonic,
+                                            sleep=lambda seconds: time.sleep(min(
+                                                seconds, max(0, deadline - time.monotonic()))))
+        if not remaining:
+            return (f"SEAT FAILED JOIN: no seat reported provisional_id={provisional_id} "
+                    f"within {_PTY_VERIFY_WAIT}s. Unverified is refused.")
+        time.sleep(min(1, remaining))
+
+
+#: What `spawn --split --cli codex --args` may carry: safety flags only. Anything that can change the
+#: model, the level, the provider or the directory (-c, -m, -p, -C, --oss, --local-provider, --remote,
+#: the dangerous bypass) would make the command differ from what the floor judged, so it is refused.
+_CODEX_ARG_VALUE_FLAGS = frozenset({"-s", "--sandbox", "-a", "--ask-for-approval"})
+_CODEX_ARG_BOOL_FLAGS = frozenset({"--search", "--no-alt-screen"})
+
+
+def _codex_args_allowed(extra: str | None) -> bool:
+    if not extra:
+        return True
+    parts = extra.split()
+    i = 0
+    while i < len(parts):
+        if parts[i] in _CODEX_ARG_BOOL_FLAGS:
+            i += 1
+        elif parts[i] in _CODEX_ARG_VALUE_FLAGS and i + 1 < len(parts) and not parts[i + 1].startswith("-"):
+            i += 2
+        else:
+            return False
+    return True
+
+
+def _codex_cwd_refusal(cwd: Path) -> str | None:
+    """the user's cwd boundary: system trees and bare C root only, never all of the C drive."""
+    import ntpath
+
+    def canonical(path: str) -> str:
+        path = path.replace("/", "\\")
+        if path.startswith("\\\\?\\"):
+            path = path[4:]
+        return ntpath.normcase(ntpath.normpath(path)).rstrip("\\")
+
+    target = canonical(str(cwd.resolve()))
+    roots = [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)", r"C:\ProgramData"]
+    roots.extend(os.environ[key] for key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)",
+                                             "ProgramW6432", "ProgramData") if os.environ.get(key))
+    banned = next((root for root in roots if target == canonical(root)
+                   or target.startswith(canonical(root) + "\\")), None)
+    if target == "c:" or banned:
+        return (f"SPAWN REFUSED: codex cwd {cwd} is bare C root or inside a banned system directory "
+                f"({banned or 'C root'}). Choose a non-system folder. Nothing was spawned.")
+    return None
+
+
+def _codex_session_buffer(session: str) -> tuple[str | None, str | None]:
+    """Read ONLY this session within a 2-second caller budget; no auth retry or write authority."""
+    import queue
+    import threading
+    import unicodedata
+    import urllib.request
+
+    replies = queue.Queue(maxsize=1)
+
+    def capture():
+        try:
+            url = os.environ.get("LITESUITE_BRIDGE_URL", "http://127.0.0.1:7423")
+            token = os.environ.get("LITESUITE_BRIDGE_TOKEN") or _bridge_token_file()
+            request = urllib.request.Request(
+                f"{url}/pty/read", data=json.dumps({"session_id": session}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(request, timeout=2) as response:
+                # Bound allocation as well as caller wait; an oversized response is unavailable.
+                raw = response.read(65537)
+            if len(raw) > 65536:
+                raise ValueError("oversized response")
+            result = json.loads(raw.decode("utf-8"))
+            if not isinstance(result, dict) or not isinstance(result.get("output"), str) or result.get("error"):
+                raise ValueError("no terminal output")
+            replies.put((result["output"], None))
+        except Exception as exc:  # noqa: BLE001 -- diagnostic failures never suppress cleanup
+            replies.put((None, type(exc).__name__))
+
+    deadline = time.monotonic() + 2
+    threading.Thread(target=capture, daemon=True).start()
+    try:
+        text, error = replies.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty:
+        return None, "2s deadline"
+    if error:
+        return None, error
+    # Keep line boundaries for screen recognition, but strip terminal escapes and other controls.
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]", "", text)
+    text = "".join(char for char in text if char in "\r\n" or not unicodedata.category(char).startswith("C"))
+    return text[-32768:], None
+
+
+def _codex_failure_buffer(session: str) -> str:
+    """Bounded sanitized failure receipt; terminal text is not blanket secret-redacted."""
+    import unicodedata
+    text, error = _codex_session_buffer(session)
+    if error or text is None:
+        return f"own-session buffer unavailable ({error or 'no output'})"
+    text = "".join(char for char in text if not unicodedata.category(char).startswith("C"))[:4096]
+    return f"own-session buffer (sanitized, max 4096 chars): {json.dumps(text, ensure_ascii=True)}"
+
+
+def _codex_folder_trust_screen(text: str) -> bool:
+    """Actual 0.159 probe3 two-option screen, not a garbled display-path identity claim.
+
+    Called ONLY for the fresh owned PTY after typing the exact requested cwd; fresh shell
+    provenance is checked before Enter, and session_meta.cwd must match exactly afterward.
+    """
+    compact = re.sub(r"\s+", "", text)
+    # Never let a historical trust screen authorize a later unrelated approval.
+    unrelated = re.search(r"approve(?:a|this|the)?command|permissionrequested|allow(?:once|always)|"
+                          r"wouldyouliketo(?:run|allow)|requiresyourapproval", compact, re.IGNORECASE)
+    return (not unrelated and "Folderaccess" in compact and "Trustthisfolder?" in compact
+            and "Codexcanread,edit,andrunfileshere,subjecttoyourpermissionsettings." in compact
+            and "Yourtrustdecisionwillbesaved." in compact
+            and "1.Trustandcontinue" in compact and "2.Quit" in compact
+            and "entercontinue" in compact and "escquit" in compact)
+
+
+def _codex_session_process(session: str):
+    """Bind an exact NEW bridge session to its live shell's psutil identity, never a title/id guess."""
+    import psutil
+
+    response = _bridge_request("GET", "/pty/list")
+    rows = response.get("sessions") if isinstance(response, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("malformed PTY session list")
+    matches = [row for row in rows if row.get("id") == session]
+    if len(matches) != 1:
+        raise ValueError(f"session {session} has no unique shell PID")
+    pid = matches[0].get("pid")
+    if type(pid) is not int or pid <= 0:
+        raise ValueError(f"session {session} has an invalid shell PID")
+    caller = psutil.Process(os.getpid())
+    if pid in {caller.pid, *(parent.pid for parent in caller.parents())}:
+        raise ValueError("new session names the caller or its ancestor, not an owned shell")
+    if sum(row.get("pid") == pid for row in rows) != 1:
+        raise ValueError("shell PID is shared by multiple bridge sessions")
+    shell = psutil.Process(pid)
+    shell.create_time()  # retain PID + birth time, not a PID to resolve again after DELETE
+    if not shell.is_running():
+        raise ValueError("new session shell is no longer running")
+    return shell
+
+
+def _codex_marker_descendants(session: str, shell, marker: str) -> list:
+    """Snapshot proven exact-marker descendants BEFORE DELETE; no global process scan."""
+    current = _codex_session_process(session)  # fresh bridge list, same retained process identity
+    if current != shell or not shell.is_running():
+        raise ValueError("session shell identity changed; descendants are unverified")
+    return [proc for proc in shell.children(recursive=True)
+            if proc.is_running() and marker in proc.cmdline()]
+
+
+def _reap_marker_processes(marker: str, targets: list, grace: float = 5.0) -> tuple[list[int], list[int]]:
+    """Reap ONLY retained, proven descendants. Exact argv token + process identity, never substring."""
+    import psutil
+
+    victims, unchecked = [], []
+    for proc in targets:
+        try:
+            if not proc.is_running():
+                continue
+            if marker not in proc.cmdline():
+                unchecked.append(proc.pid)
+                continue
+            victims.append(proc)
+            proc.terminate()  # psutil checks PID reuse against the retained identity
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error:
+            unchecked.append(proc.pid)
+    _gone, alive = psutil.wait_procs(victims, timeout=grace)
+    return [p.pid for p in victims], sorted(set(unchecked + [p.pid for p in alive]))
+
+
+def _spawn_codex_split(
+    *, model: str | None, thinking_level: str | None, additional_args: str | None,
+    cwd: str | None, name: str | None, pane: str | None, direction: str | None,
+    spawned_by: str | None,
+) -> None:
+    """T0088-C: `spawn --split --cli codex`, the ONE owner of a governed codex CLI launch.
+
+    The codex CLI is named at or above the fleet floor (model AND level are required and gated),
+    launched into an EXPLICITLY NAMED canvas pane with a fresh random marker as its whole prompt,
+    and then proven from its own rollout (fleet_policy.verify_codex_rollout: the exact marker
+    message, the SAME turn's model and effort). Every way out but a verified seat kills TARGET-ONLY
+    (named bridge DELETE plus exact-marker descendants proven before DELETE against the new
+    session's retained shell identity). Cleanup failures and unverifiable residue are reported,
+    including a cancel (Ctrl-C) or a crash while verifying, and never retried. A codex
+    CLI seat runs no liteharness hook here, so no presence row is invented for it."""
+    from . import fleet_policy
+
+    if not model or not thinking_level:
+        print("SPAWN REFUSED: --cli codex needs --model and --thinking-level (the codex floor judges both). "
+              "Nothing was spawned.")
+        sys.exit(2)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", model) or not re.fullmatch(r"[a-z]+", thinking_level):
+        print("SPAWN REFUSED: --model and --thinking-level must be plain names. Nothing was spawned.")
+        sys.exit(2)
+    if not _codex_args_allowed(additional_args):
+        print("SPAWN REFUSED: --args for a codex seat may only carry -s/--sandbox, -a/--ask-for-approval, "
+              "--search or --no-alt-screen; anything that could change the model, level, provider or "
+              "directory is refused. Nothing was spawned.")
+        sys.exit(2)
+    caller = (spawned_by or os.environ.get("LITEHARNESS_AGENT_ID") or "").strip()
+    if not caller:
+        print("SPAWN REFUSED: --cli codex needs --spawned-by or LITEHARNESS_AGENT_ID. Nothing was spawned.")
+        sys.exit(2)
+    target_dir = Path(cwd or os.getcwd()).expanduser()
+    if not target_dir.is_absolute() or not target_dir.is_dir():
+        print("SPAWN REFUSED: cwd must be an absolute existing directory. Nothing was spawned.")
+        sys.exit(2)
+    target_dir = target_dir.resolve()
+    refusal = _codex_cwd_refusal(target_dir) or fleet_policy.gate("codex", model, thinking_level)
+    if refusal:
+        print(refusal)
+        sys.exit(2)
+    base = f"codex -m {model} -c model_reasoning_effort={thinking_level}" + (f" {additional_args}" if additional_args else "")
+    marker = fleet_policy.new_spawn_marker()
+    typed = None if re.search(r"[;&|`$<>\r\n]", base) else fleet_policy.with_spawn_marker(base, marker)
+    if typed is None:  # a shell metacharacter, or a command with no unambiguous place for the marker
+        print(_CODEX_NOT_MARKABLE)
+        sys.exit(2)
+
+    t0 = time.time()
+    split_res = _place_split(pane, caller, direction, cwd=str(target_dir))
+    session = split_res.get("newSessionId")
+    if not session or split_res.get("error") or split_res.get("ok") is False:
+        print(_split_refusal(split_res, pane))
+        sys.exit(2 if split_res.get("error") == "grid_full" else 1)
+    # Placement resolves an exact id, including when no --pane was supplied.
+    # Keep the launcher guard: an alias must never reach the typed command.
+    pane = split_res.get("paneId")
+    if not pane or str(pane).startswith("self"):
+        print("SPAWN REFUSED: --cli codex needs --pane with an exact pane id (from GET /context), never the "
+              "caller's own. Nothing was spawned.")
+        sys.exit(2)
+
+    shell = None
+
+    def take_down(reason: str) -> str:
+        """Snapshot owned targets first; independently attempt named DELETE and proven reap."""
+        details, targets = [], []
+        try:
+            details.append(_codex_failure_buffer(session))
+        except Exception as exc:  # noqa: BLE001 -- cleanup must run even if diagnostic formatting fails
+            details.append(f"own-session buffer unavailable ({type(exc).__name__})")
+        try:
+            if shell is None:
+                raise ValueError("no proven new-session shell identity")
+            targets = _codex_marker_descendants(session, shell, marker)
+        except Exception as exc:  # noqa: BLE001
+            details.append(f"process provenance unavailable: {exc}; residual processes UNVERIFIED; no guessed kill")
+        try:
+            cleanup = _bridge_request("DELETE", f"/pty/{session}")
+            if (not isinstance(cleanup, dict) or cleanup.get("success") is not True
+                    or cleanup.get("ok") is False or cleanup.get("error")):
+                details.append(f"FATAL CLEANUP FAILED for session {session}: {json.dumps(cleanup)}")
+            else:
+                details.append(f"pane DELETE acknowledged (session {session})")
+        except Exception as exc:  # noqa: BLE001
+            details.append(f"FATAL CLEANUP FAILED for session {session}: {exc}")
+        try:
+            found, alive = _reap_marker_processes(marker, targets)
+            details.append(f"{len(found)} proven process(es) targeted")
+            if alive:
+                details.append(f"process(es) {alive} survived or could not be checked; residual processes UNVERIFIED")
+        except Exception as exc:  # noqa: BLE001
+            details.append(f"proven process cleanup failed: {exc}; residual processes UNVERIFIED")
+        return f"{reason}; {'; '.join(details)}. It is NOT relaunched."
+
+    reason: str | None = None
+    interrupted: BaseException | None = None
+    outcome: dict = {}
+    print(f"Loaded: {os.path.abspath(__file__)}")
+    try:
+        shell = _codex_session_process(session)  # refuse missing provenance BEFORE typing codex
+        safe_dir = str(target_dir).replace("'", "''")
+        line = (f"Set-Location -LiteralPath '{safe_dir}'; $env:NO_COLOR=$null; "
+                f"$env:COLORTERM='truecolor'; {typed}")
+        time.sleep(1.5)  # let the fresh shell print its prompt first, or the typed line is lost
+        written = _bridge_request("POST", "/pty/write", {"session_id": session, "data": line + "\r"})
+        if not written.get("ok"):
+            reason = f"could not type the codex launch into the pane: {written.get('error', 'write failed')}"
+        else:
+            print("Launched codex in a split pane; verifying it from its own rollout:")
+            print(f"  Canvas session: {session}")
+            print(f"  Directory: {target_dir}")
+            entered = False
+            deadline = time.monotonic() + CODEX_VERIFY_WAIT
+
+            def watch_folder_trust(delay: float) -> None:
+                nonlocal entered
+                started = time.monotonic()
+                if not entered and started < deadline:
+                    text, _error = _codex_session_buffer(session)
+                    if time.monotonic() < deadline and text and _codex_folder_trust_screen(text):
+                        # the user authorized DEFAULT Enter ONLY for this exact folder-trust screen.
+                        entered = True  # even a failed write is never retried
+                        _codex_marker_descendants(session, shell, marker)  # fresh SAME shell provenance
+                        if time.monotonic() >= deadline:
+                            return  # provenance lookup consumed the budget: never send late Enter
+                        answer = _bridge_request("POST", "/pty/write", {"session_id": session, "data": "\r"})
+                        if not answer.get("ok"):
+                            raise RuntimeError("could not answer the owned Codex folder-trust prompt")
+                        print(f"Answered Codex folder-trust prompt once (session {session}, cwd {target_dir})")
+                remaining = min(delay - (time.monotonic() - started), deadline - time.monotonic())
+                if remaining > 0:
+                    time.sleep(remaining)
+
+            reason = fleet_policy.verify_codex_rollout(marker, model, thinking_level, since=t0,
+                                                       wait=CODEX_VERIFY_WAIT, result=outcome,
+                                                       sleep=watch_folder_trust, expect_cwd=str(target_dir))
+            if reason:
+                reason += " Attribution is NOT verified"
+    except BaseException as exc:  # noqa: BLE001 -- a cancel or a crash must not leave an unverified seat
+        if not isinstance(exc, Exception):  # Ctrl-C and the like: clean up, then let the cancel through
+            interrupted = exc
+        reason = f"{type(exc).__name__} before the seat was verified ({exc})" if str(exc) else \
+            f"{type(exc).__name__} before the seat was verified"
+    if reason:
+        print(f"SPAWN REFUSED: {take_down(reason)}")
+        if interrupted is not None:
+            raise interrupted
+        sys.exit(2)
+    if name:
+        rename_error = _rename_canvas_seat(str(session), name)
+        if rename_error:
+            print(f"Warning: canvas title not updated: {rename_error}", file=sys.stderr)
+    print(f"  Verified: codex session {outcome['sid']} ran model={outcome['model']} effort={outcome['effort']} "
+          f"(the marker was its whole first message, same turn {outcome['turn_id']})")
+    print(json.dumps({"canvas_session": session, "codex_session": outcome["sid"], "model": outcome["model"],
+                      "effort": outcome["effort"], "turn_id": outcome["turn_id"], "marker": marker}))
+
+
+def cmd_fleet_check(argv: list[str]) -> None:
+    """liteharness fleet-check --backend B --model M --thinking-level T
+    liteharness fleet-check --agent-id ID [--backend B] [--wait SECONDS] [--allow-silent]
+                            [--expect-model M] [--expect-thinking T]
+    Exit 0 = allowed; exit 2 = refused (the reason is printed). A pre-launch OK
+    says whether a floor governs the launch ("OK: governed ..." / "OK: ungoverned ..."),
+    so a spawner verifies the seat after launch only when there is a floor to hold."""
+    from . import fleet_policy
+    allow_silent = "--allow-silent" in argv
+    argv = [a for a in argv if a != "--allow-silent"]
+    opts = dict(zip(argv[::2], argv[1::2]))
+    if "--agent-id" in opts:
+        why = fleet_policy.verify_seat(opts["--agent-id"], config.get_root(),
+                                       wait=float(opts.get("--wait", 90)),
+                                       backend=opts.get("--backend"), allow_silent=allow_silent,
+                                       expect_model=opts.get("--expect-model"),
+                                       expect_thinking=opts.get("--expect-thinking"))
+        ok = "OK: the seat reported a model and level at or above the fleet floor"
+    else:
+        backend, model = opts.get("--backend"), opts.get("--model")
+        why = fleet_policy.gate(backend, model, opts.get("--thinking-level"))
+        ok = ("OK: governed, at or above the fleet floor"
+              if not why and fleet_policy.floor_for(fleet_policy.load()[0], backend, model)
+              else "OK: ungoverned, no fleet floor applies")
+    if why:
+        print(why)
+        sys.exit(2)
+    print(ok)
+
+
+def _validate_system_prompt_file(value: str) -> None:
+    """Validate the complete caller source without rewriting it or publishing anything."""
+    try:
+        source = Path(value)
+        if not source.is_absolute() or not source.is_file():
+            raise ValueError("must be an absolute existing regular UTF-8 file")
+        if "\0" in source.read_text(encoding="utf-8"):
+            raise ValueError("body must not contain NUL")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"--system-prompt-file: {exc}") from exc
+
+
+def _spawn_litetui_agent(
+    *, model: str | None, cwd: str | None, prompt: str | None,
+    name: str | None, tier: str | None, pty_mode: bool, split_mode: bool,
+    pane: str | None, direction: str | None, cognitive: str | None,
+    backend: str | None, thinking_level: str | None, spawned_by: str | None,
+    takeover: bool = False,
+    owner_title: str | None = None, memory_dir: str | None = None,
+    system_prompt_file: str | None = None,
+    start_server: bool = False, model_path: str | None = None,
+) -> None:
+    """One LiteTUI launch owner; the bridge resolves/places but never governs."""
+    from . import agent_names, fleet_policy
+
+    if not (pty_mode or split_mode) or (pty_mode and split_mode):
+        print("SPAWN REFUSED: LiteTUI requires exactly one of --pty or --split.")
+        sys.exit(2)
+    if not name or not tier or tier not in _roles.ROLES:
+        print("SPAWN REFUSED: LiteTUI requires --name and a valid --tier (a role: "
+              + ", ".join(_roles.ROLES) + ").")
+        sys.exit(2)
+    caller = (spawned_by or os.environ.get("LITEHARNESS_AGENT_ID") or "").strip()
+    if not caller:
+        print("SPAWN REFUSED: LiteTUI needs --spawned-by or LITEHARNESS_AGENT_ID.")
+        sys.exit(2)
+    if owner_title:
+        from . import strict_registration
+        from .agent_store import StoreError
+        try:
+            strict_registration.validate_available_name(config.get_root(), owner_title)
+        except StoreError as exc:
+            print(f"SPAWN REFUSED: owner title {owner_title!r}: {exc}. "
+                  "--takeover cannot bypass a live or uninspectable owner. Nothing was spawned.")
+            sys.exit(2)
+    # T0236-T1: a name is one agent, one conversation, for good. A fresh spawn never
+    # mints a second agent under a name the index already holds (new contacts, new
+    # instincts); the holder is resumed. --takeover is the explicit, audited exception.
+    try:
+        held = agent_names.resolve_name(name)
+    except agent_names.IndexCorrupt as exc:
+        print(f"SPAWN REFUSED: {exc}")
+        sys.exit(2)
+    if held and not takeover:
+        print(f"SPAWN REFUSED: the name {name!r} already belongs to agent {held['agent_id']} "
+              f"(conversation {held['convo_id']}, cwd {held['cwd']}). Resume it: "
+              f"liteharness spawn --split --resume {held['name']} --tier {tier}; "
+              "a live seat is messaged by inbox instead. "
+              + ("For an owner successor with no live title holder, pass --takeover. " if owner_title else "")
+              + "Nothing was spawned.")
+        sys.exit(2)
+    target_dir = Path(cwd or os.getcwd()).expanduser()
+    if not target_dir.is_absolute() or not target_dir.is_dir():
+        print("SPAWN REFUSED: cwd must be an absolute existing directory. Nothing was spawned.")
+        sys.exit(2)
+    target_dir = target_dir.resolve()
+    floor_model = None if model == "local-auto" else model
+    try:
+        pre = fleet_policy.gate(backend or ("codex" if not floor_model else None),
+                                floor_model, thinking_level)
+        governed = bool(fleet_policy.floor_for(fleet_policy.load()[0],
+                        backend or ("codex" if not floor_model else None), floor_model))
+    except fleet_policy.PolicyError as exc:
+        print(f"SPAWN REFUSED: {exc}")
+        sys.exit(2)
+    if pre:
+        print(pre)
+        sys.exit(2)
+    if system_prompt_file is not None:
+        try:
+            _validate_system_prompt_file(system_prompt_file)
+        except ValueError as exc:
+            print(f"SPAWN REFUSED: {exc}. Nothing was spawned.")
+            sys.exit(2)
+    resolved = _bridge_request("POST", "/harness/spawn/resolve", {
+        "cli": "litetui", "name": name, "tier": _roles.wire_tier(tier),
+        **({"systemPromptFile": system_prompt_file} if system_prompt_file is not None else {}),
+        **({"model": model} if model else {}),
+        **({"backend": backend} if backend else {}),
+        **({"thinkingLevel": thinking_level} if thinking_level else {}),
+        **({"prompt": prompt} if prompt is not None else {}),
+        "cwd": str(target_dir),
+        **({"cognitive": cognitive} if cognitive else {}),
+        "spawnedBy": caller,
+    })
+    if not resolved.get("ok"):
+        print(f"SPAWN REFUSED: {resolved.get('message') or resolved.get('error', 'spawn resolution failed')}")
+        sys.exit(2)
+    from . import owned_launch
+    from .agent_store import StoreError
+    try:
+        root = owned_launch.data_root(resolved)
+        launch = owned_launch.request(resolved, root=root, name=name,
+                                      agent_id=resolved.get('agentId'), backend=backend,
+                                      model=model, thinking_level=thinking_level, fresh=True,
+                                      system_prompt_file=system_prompt_file)
+        if start_server:
+            launch["args"].append("--start-server")
+        if model_path is not None:
+            launch["args"].extend(["--model-path", model_path])
+        if owner_title:
+            # LiteTUI owner mode creates its own identity from the memory folder.
+            # Keep the resolver's agent id in env, not the mutually exclusive argv.
+            for flag in ("--create-agent", "--agent-id"):
+                at = launch["args"].index(flag)
+                del launch["args"][at:at + 2]
+            launch["args"].extend(["--owner", owner_title, "--memory", memory_dir])
+    except (StoreError, OSError, TypeError) as exc:
+        print(f"SPAWN REFUSED: {exc}. Nothing was spawned.")
+        sys.exit(2)
+    launched_at = datetime.now(timezone.utc)
+    try:
+        if pty_mode:
+            created = _bridge_request("POST", "/pty/create", {
+                "shell": launch["shell"], "args": launch.get("args", []),
+                "env": launch.get("env", {}), "cwd": launch.get("cwd") or str(target_dir),
+                "harnessAgentId": launch["harnessAgentId"], "focus": False,
+            })
+        else:
+            created = _place_split(pane, caller, direction, cwd=str(target_dir), launch=launch)
+    except Exception as exc:
+        print(f"SPAWN REFUSED: launch may have created a session; check GET /pty/orphans. "
+              f"Bridge creation transport failed: {exc}")
+        sys.exit(2)
+    # A creation request can reach the renderer before its response is lost. Only
+    # grid_full is a documented pre-creation refusal; no guessed agent-id cleanup.
+    if not isinstance(created, dict):
+        print("SPAWN REFUSED: launch may have created a session; check GET /pty/orphans. "
+              "Bridge returned a malformed creation response.")
+        sys.exit(2)
+    if created.get("error") or created.get("ok") is False:
+        if split_mode and created.get("error") == "grid_full":
+            print(f"SPAWN REFUSED: {created.get('message') or created['error']}")
+        else:
+            print(f"SPAWN REFUSED: {created.get('message') or created.get('error')}; "
+                  "launch may have created a session; check GET /pty/orphans")
+        sys.exit(2)
+    session = created.get("session_id") or created.get("newSessionId")
+    if not session:
+        print("SPAWN REFUSED: bridge returned no session id; launch may have created a session; "
+              "check GET /pty/orphans. No session was guessed or deleted.")
+        sys.exit(2)
+    receipt_error = _wait_owned_runtime(resolved["agentId"], session, launched_at)
+    if receipt_error:
+        print(f"SPAWN REFUSED: {receipt_error}")
+        sys.exit(2)
+    try:
+        why = fleet_policy.verify_seat(
+            resolved["agentId"], config.get_root(), wait=90,
+            backend=backend, allow_silent=not governed,
+            expect_model=floor_model, expect_thinking=thinking_level,
+        )
+    except Exception as exc:
+        why = f"fleet verification failed: {exc}"
+    if why:
+        try:
+            cleanup = _bridge_request("DELETE", f"/pty/{session}")
+        except Exception as exc:
+            print(f"SPAWN REFUSED: {why}; FATAL CLEANUP FAILED for session {session}: {exc}")
+            sys.exit(2)
+        if not isinstance(cleanup, dict) or cleanup.get("success") is not True or cleanup.get("ok") is False or cleanup.get("error"):
+            print(f"SPAWN REFUSED: {why}; FATAL CLEANUP FAILED for session {session}: {json.dumps(cleanup)}")
+            sys.exit(2)
+        print(f"SPAWN REFUSED: {why}; kill requested for session {session}; process reap pending: {json.dumps(cleanup)}")
+        sys.exit(2)
+    if split_mode:
+        rename_error = _rename_canvas_seat_retrying(str(session), name)
+        if rename_error:
+            print(f"Warning: canvas title not updated after retries: {rename_error}; a LiteTUI seat "
+                  "does not re-assert it at registration", file=sys.stderr)
+    try:
+        final_policy_error = fleet_policy.verify_seat(
+            resolved["agentId"], config.get_root(), wait=0, backend=backend,
+            allow_silent=not governed, expect_model=floor_model, expect_thinking=thinking_level)
+    except Exception as exc:
+        final_policy_error = f"Final policy evidence unavailable: {exc}"
+    if final_policy_error:
+        print(f"SPAWN REFUSED: exact session {session}: {final_policy_error}; inspect, do not relaunch")
+        sys.exit(2)
+    receipt_error = _owned_runtime_receipt(resolved["agentId"], session, launched_at)
+    if receipt_error:
+        print(f"SPAWN REFUSED: exact session {session}: {receipt_error}; inspect, do not relaunch")
+        sys.exit(2)
+    # Folder is authoritative. No legacy .convos scan/index write on fresh birth.
+    print(json.dumps({"agent_id": resolved["agentId"], "agent_home": str(root / '.agents' / name),
+                      **created}, ensure_ascii=False))
+
+
+#: How long a fresh LiteTUI spawn waits for the seat's born conversation to appear on disk.
+FRESH_NAME_WAIT_SECONDS = 10.0
+
+
+def _record_fresh_name(name: str, agent_id: str, cwd: str, backend: str | None,
+                       model: str | None, takeover: bool, wait: float | None = None,
+                       *, data_root: str | None = None) -> None:
+    """Bind the born conversation using the launcher's authoritative data root.
+
+    Prefer the bridge's root over any caller-side installation. For old bridges,
+    retain _convo_root's explicit environment and LiteTUI-owned import fallback.
+    Missing roots are reported immediately; resolved roots are retried for delayed
+    first-turn persistence. Index failures never undo an already successful launch.
+    """
+    from . import agent_names
+    from .resume_seat import _convo_root, _read_json
+    prefix = f"Warning: name index not updated for {name!r}: "
+    try:
+        if data_root is not None and not isinstance(data_root, str):
+            raise ValueError("bridge liteTuiDataRoot must be a string")
+        if data_root is not None and data_root.strip():
+            bridge_root = Path(data_root).expanduser()
+            if not bridge_root.is_absolute():
+                raise ValueError("bridge liteTuiDataRoot must be an absolute path")
+            root = bridge_root.resolve() / ".convos"
+        else:
+            root = _convo_root()
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(prefix + f"LiteTUI data root unresolved ({exc}); the bridge must return "
+              "liteTuiDataRoot or set LITETUI_DATA_ROOT to the launched seat's data root",
+              file=sys.stderr)
+        return
+    wait_seconds = FRESH_NAME_WAIT_SECONDS if wait is None else wait
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            found = sorted(p.parent.name for p in root.glob("*/settings.json")
+                           if _read_json(p).get("seat_id") == agent_id)
+        except OSError as exc:
+            print(prefix + f"cannot scan LiteTUI data root {root}: {exc}", file=sys.stderr)
+            return
+        if len(found) == 1:
+            convo_id = found[0]
+            break
+        if len(found) > 1:
+            print(prefix + f"ambiguous: {len(found)} conversations with seat_id {agent_id} "
+                  f"under {root}: {', '.join(found)}; resolve the duplicate identities before indexing",
+                  file=sys.stderr)
+            return
+        if time.monotonic() >= deadline:
+            print(prefix + f"no matching conversation after {wait_seconds:g} seconds for seat_id "
+                  f"{agent_id} under {root}; the seat may not have persisted its first turn yet; "
+                  "once it has, run liteharness names --backfill --data-root "
+                  f'"{root.parent}" --apply', file=sys.stderr)
+            return
+        time.sleep(0.5)
+    try:
+        agent_names.record_name(name, agent_id, convo_id, cwd, backend=backend, model=model,
+                                takeover=takeover)
+    except agent_names.NameIndexError as exc:
+        print(f"Warning: name index not updated: {exc}", file=sys.stderr)
+
+
+def _names_backfill(argv: list[str]) -> None:
+    """Record unambiguous LiteTUI seats from <data-root>/.convos into names.json (dry run default)."""
+    from . import agent_names
+    root = None
+    if "--data-root" in argv:
+        at = argv.index("--data-root")
+        root = argv[at + 1] if at + 1 < len(argv) else None
+    if not root or not os.path.isdir(os.path.join(root, ".convos")):
+        print("names --backfill needs --data-root <dir> containing .convos", file=sys.stderr)
+        sys.exit(2)
+    apply = "--apply" in argv
+    try:
+        report = agent_names.backfill_from_convos(root, apply=apply)
+    except agent_names.NameIndexError as exc:
+        print(f"names --backfill refused: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if "--json" in argv:
+        print(json.dumps(report, indent=2))
+        return
+    skipped = report["skipped"]
+    print(f"{'APPLIED' if apply else 'DRY RUN (pass --apply to write)'}: scanned {report['scanned']} "
+          f"conversation(s) under {report['data_root']}; skipped {skipped['no_seat']} without a seat, "
+          f"{skipped['no_convo_jsonl']} without convo.jsonl, {skipped['unreadable']} unreadable")
+    print(f"  {'recorded' if apply else 'would record'}: {len(report['recorded'])}; "
+          f"already indexed: {len(report['already'])}; conflicts skipped: {len(report['conflicts'])}")
+    for r in report["recorded"]:
+        print(f"    + {r['name']}  agent {r['agent_id']}  convo {r['convo_id']}")
+    for c in report["conflicts"]:
+        print(f"    ! {c['name']}  [{c['reason']}]  {len(c['convos'])} conversation(s), "
+              f"{len(c['agent_ids'])} seat(s) -- not recorded")
+
+
+def cmd_names(argv: list[str]) -> None:
+    """`liteharness names --list [--json]` / `--backfill --data-root <dir> [--apply]` (T0236)."""
+    from . import agent_names
+    if "--backfill" in argv:
+        _names_backfill(argv)
+        return
+    if "--list" not in argv:
+        print("Usage: liteharness names --list [--json]\n"
+              "       liteharness names --backfill --data-root <LiteTUI data dir> [--apply] [--json]",
+              file=sys.stderr)
+        sys.exit(2)
+    try:
+        rows = agent_names.list_names()
+    except agent_names.IndexCorrupt as exc:
+        print(f"names index unreadable: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if "--json" in argv:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("No named agents. A LiteTUI spawn or resume records one.")
+        return
+    print(f"{'NAME':<28} {'AGENT_ID':<36} {'CONVO_ID':<36} {'BACKEND/MODEL':<24} {'LAST_ACTIVE':<26} CWD")
+    for r in rows:
+        bm = "/".join(x for x in (r.get("backend"), r.get("model")) if x) or "-"
+        print(f"{r['name']:<28} {r['agent_id']:<36} {r['convo_id']:<36} {bm:<24} "
+              f"{str(r.get('last_active_at') or '-'):<26} {r.get('cwd') or '-'}")
 
 
 def cmd_spawn(
@@ -2607,26 +4555,254 @@ def cmd_spawn(
     team: str | None = None,
     split_mode: bool = False,
     split_pane: str | None = None,
-    # "vertical" = vertical divider = panes side-by-side, terminals stay TALL.
-    # "horizontal" stacks flat bands where leaf chrome eats the height
-    # (RULING, Ryan 2026-08-07: fleet splits must form a grid, columns first).
-    split_direction: str = "vertical",
+    # None (T906, the user 2026-09-25) = no direction is sent, so LiteSuite puts the
+    # new terminal in the pane's next standard-grid slot ("max terminals across"
+    # setting). "vertical" / "horizontal" (--direction) still force that divider.
+    split_direction: str | None = None,
     cognitive: str | None = None,
+    resume_agent_id: str | None = None,
+    resume_convo_id: str | None = None,
+    kill_old: bool = False,
+    backend: str | None = None,
+    thinking_level: str | None = None,
+    spawned_by: str | None = None,
+    spawn_cli: str = "claude",
+    resume_harness_id: str | None = None,
+    takeover: bool = False,
+    owner_title: str | None = None,
+    memory_dir: str | None = None,
+    system_prompt_file: str | None = None,
+    start_server: bool = False,
+    model_path: str | None = None,
 ) -> None:
-    """Spawn a new Claude Code session.
+    """Spawn a new Claude Code session or resume a Claude Code or LiteTUI split.
 
-    --split: spawn ALONGSIDE — split a canvas pane (default: the caller's own)
-             and boot the agent visibly in the new split
+    --split: fill an existing terminal pane (own, fleet, other active panes),
+             opening a new terminal pane only when none fits
     --pty: spawn via ConPTY daemon (enables send-input/read-output control)
-    default: spawn via Windows Terminal (visible tab, no stdin control)
+    default: spawn via Windows Terminal (visible window, no stdin control)
     """
     import subprocess
 
-    target_dir = cwd or os.getcwd()
+    if spawn_cli not in ("claude", "litetui", "codex"):
+        print("SPAWN REFUSED: --cli must be claude, litetui or codex. Nothing was spawned.")
+        sys.exit(2)
+    if (start_server or model_path is not None) and (
+            spawn_cli != "litetui" or resume_agent_id or resume_convo_id):
+        print("SPAWN REFUSED: --start-server / --model-path require a fresh --cli litetui spawn. "
+              "Nothing was spawned.")
+        sys.exit(2)
+    if model_path is not None:
+        import ntpath
+        # Windows drive syntax must be checked even when the harness runs on POSIX.
+        if ntpath.splitdrive(model_path)[0].lower() in ("f:", "\\\\?\\f:", "\\\\.\\f:"):
+            print("SPAWN REFUSED: --model-path on F: is storage, never a load source. Nothing was spawned.")
+            sys.exit(2)
+    if system_prompt_file is not None and (spawn_cli == "codex" or
+            (not resume_agent_id and (spawn_cli != "litetui" or resume_convo_id))):
+        print("SPAWN REFUSED: --system-prompt-file requires a fresh --cli litetui spawn or "
+              "an owned LiteTUI --resume target. Nothing was spawned.")
+        sys.exit(2)
+    if owner_title or memory_dir:
+        from . import owner as _owner
+        if not (owner_title and memory_dir):
+            print(f"SPAWN REFUSED: {'--memory' if owner_title else '--owner'} is also required: "
+                  "--owner <Title> --memory <dir> go together. Nothing was spawned.")
+            sys.exit(2)
+        if (spawn_cli not in ("claude", "litetui") or prompt
+                or (cognitive and spawn_cli != "litetui" and not (resume_agent_id and system_prompt_file is not None))
+                or (tier and _roles.normalize_role(tier) != "owner")
+                or (name and name != owner_title)):
+            print("SPAWN REFUSED: --owner takes its prompt from SOUL.md and its name from the title, so it "
+                  "cannot be combined with --prompt, --cognitive on Claude, a different --name, a --tier other "
+                  "than owner, or --cli other than claude or litetui. "
+                  "Nothing was spawned.")
+            sys.exit(2)
+        if spawn_cli == "litetui" or resume_agent_id or resume_convo_id:
+            try:
+                _owner.check_title(owner_title)
+                memory = Path(memory_dir)
+                if not memory.is_absolute() or not memory.is_dir():
+                    raise _owner.OwnerError("--memory must be an absolute existing directory")
+                _owner.memory_files(memory)
+                memory = memory.resolve()
+                repository = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                                            cwd=memory, capture_output=True, text=True, timeout=10)
+                if repository.returncode != 0:
+                    raise _owner.OwnerError("--memory must be inside a git repository; the handoff is a commit")
+                memory_dir = str(memory)
+            except (_owner.OwnerError, OSError, subprocess.SubprocessError) as exc:
+                print(f"SPAWN REFUSED: {exc}. Nothing was spawned.")
+                sys.exit(2)
+        else:
+            try:
+                prompt = _owner.owner_prompt(owner_title, memory_dir)
+            except _owner.OwnerError as exc:
+                print(f"SPAWN REFUSED: {exc}. Nothing was spawned.")
+                sys.exit(2)
+        name, tier = owner_title, "owner"
+    _tier_note = None
+    if tier:
+        _role = _roles.normalize_role(tier)
+        if _role is None:
+            print(f"SPAWN REFUSED: --tier {tier!r} is not a role; use one of "
+                  f"{', '.join(_roles.ROLES)}. Nothing was spawned.")
+            sys.exit(2)
+        _tier_note = _roles.deprecation_note(tier)
+        tier = _role
+    if tier and _tier_note and spawn_cli != "codex":
+        print(_tier_note, file=sys.stderr)
+    if spawn_cli == "codex":
+        # T0088-C (this branch only). Codex runs no liteharness hook, so it takes no tier, brief or
+        # cognitive architecture, and --pty is closed to it (a second daemon start is not allowed).
+        if (not split_mode or pty_mode or worktree or exec_cmd or kill_old or backend or permission_mode
+                or prompt or tier or team or cognitive or resume_agent_id or resume_convo_id):
+            print("SPAWN REFUSED: --cli codex takes only --split with --model, --thinking-level, --args, "
+                  "--pane, --direction, --cwd, --name and --spawned-by. Nothing was spawned.")
+            sys.exit(2)
+        _spawn_codex_split(model=model, thinking_level=thinking_level, additional_args=additional_args,
+                           cwd=cwd, name=name, pane=split_pane, direction=split_direction,
+                           spawned_by=spawned_by)
+        return
+    # Cognitive architecture — MECHANICAL delivery (RULING, the user 2026-08-07:
+    # "the orch flow is broken without them getting their correct prompts").
+    # Discipline-based delivery ("tell the agent to read its file") failed
+    # silently the same day the brief-below-the-fold bug did; a polymath spawn
+    # now resolves its architecture file HERE and the SessionStart hook injects
+    # the content. --cognitive overrides; otherwise --name is tried against the
+    # library, so `--name Linus` alone is enough. A plain fleet name resolving
+    # to nothing is the normal case, not an error.
+    # T0463-B: an explicit --cognitive that resolves to nothing used to WARN and boot a
+    # generic seat. It is refused here, before a name is evicted, a worktree made or a
+    # pane opened. T0465: this is the one gate, ahead of the route split, so the fresh
+    # litetui and resume routes pass through it too (codex refuses --cognitive above).
+    try:
+        from . import prompts as _prompts_mod
+        # An owner's title is not a polymath; only an explicit --cognitive selects its method.
+        _cog = None if owner_title and not cognitive else _prompts_mod.resolve_cognitive_file(
+            cognitive or name or "", tier or _roles.DEFAULT_ROLE, tier_default=not cognitive)
+    except Exception as _cog_exc:  # noqa: BLE001 — a name-only miss never kills a spawn
+        if cognitive:
+            print(f"SPAWN REFUSED: --cognitive {cognitive!r} could not be resolved "
+                  f"({_cog_exc!r}). Nothing was spawned.")
+            sys.exit(2)
+        _cog = None
+    if _cog is None and cognitive:
+        try:
+            valid = ", ".join(_prompts_mod.list_cognitive_names()) or "none (no library resolved)"
+        except Exception as _list_exc:  # noqa: BLE001 — the refusal must still print
+            valid = f"unlisted ({_list_exc!r})"
+        print(f"SPAWN REFUSED: --cognitive {cognitive!r} matches no cognitive architecture. "
+              f"Valid names: {valid}. Nothing was spawned.")
+        sys.exit(2)
+
+    if not (resume_agent_id or resume_convo_id):
+        # T0236-T4: a worker or leader is born in an explicit repo root. Falling back to
+        # the CALLER's cwd is how seats ended up in the wrong tree. Resume takes its cwd
+        # from the name index.
+        if not cwd and (tier or _roles.DEFAULT_ROLE) in _roles.CWD_REQUIRED_ROLES:
+            print(f"SPAWN REFUSED: pass --cwd <repo root>; a {tier or _roles.DEFAULT_ROLE} spawn never "
+                  "inherits the caller's cwd. Nothing was spawned.")
+            sys.exit(2)
+    if spawn_cli == "litetui" and not (resume_agent_id or resume_convo_id):
+        if worktree or exec_cmd or additional_args or kill_old or permission_mode:
+            print("SPAWN REFUSED: LiteTUI does not accept --worktree, --exec, --args, --kill-old or --permission-mode.")
+            sys.exit(2)
+        _spawn_litetui_agent(model=model, cwd=cwd, prompt=prompt, name=name, tier=tier,
+                             pty_mode=pty_mode, split_mode=split_mode, pane=split_pane,
+                             direction=split_direction, cognitive=cognitive,
+                             backend=backend, thinking_level=thinking_level,
+                             spawned_by=spawned_by, takeover=takeover,
+                             owner_title=owner_title, memory_dir=memory_dir,
+                             system_prompt_file=system_prompt_file,
+                             start_server=start_server, model_path=model_path)
+        return
+
+    if resume_agent_id or resume_convo_id:
+        if not split_mode or worktree or pty_mode or exec_cmd or additional_args:
+            print("SPAWN REFUSED: seat resume requires --split and cannot use --worktree, --pty, --exec or --args.")
+            sys.exit(2)
+        from .resume_seat import spawn_resume
+        try:
+            spawn_resume(agent_id=resume_agent_id, convo_id=resume_convo_id,
+                         pane=split_pane, direction=split_direction, cwd=cwd,
+                         name=name, tier=tier, model=model, backend=backend,
+                         thinking_level=thinking_level, spawned_by=spawned_by,
+                         kill_old=kill_old, prompt=prompt, cognitive=cognitive,
+                         **({"system_prompt_file": system_prompt_file} if system_prompt_file is not None else {}),
+                         **({"owner_title": owner_title, "memory_dir": memory_dir} if owner_title else {}))
+        except ValueError as exc:
+            print(f"SPAWN REFUSED (resume did not report success): {exc}. Inspect any named recovery request/session before retrying.")
+            sys.exit(2)
+        return
+    if takeover:
+        print("SPAWN REFUSED: --takeover applies only to a fresh --cli litetui spawn. Nothing was spawned.")
+        sys.exit(2)
+    if kill_old or backend or thinking_level:
+        print("SPAWN REFUSED: --kill-old, --backend and --thinking-level require --resume or --convo.")
+        sys.exit(2)
+
+    # T0122 (T1093): only the --pty branch launches exec_cmd; --split, canvas and
+    # terminal spawns always launch claude. The floor gate below reads exec_cmd,
+    # so without this it would certify a command that never runs. --split wins the
+    # route over --pty (spawn_mode below), so --split --pty --exec is refused too.
+    if exec_cmd and (split_mode or not pty_mode):
+        print("SPAWN REFUSED: --exec runs only with --pty alone; a --split, canvas or terminal spawn "
+              "always launches claude, so it would ignore the command. Nothing was spawned.")
+        sys.exit(2)
+
+    # T1025: the fleet floor runs before anything is named, created or launched.
+    refusal = _spawn_floor_refusal(model, exec_cmd)
+    if refusal:
+        print(refusal)
+        sys.exit(2)
+
+    # Absolute: the split path types a Set-Location into ANOTHER shell, where a
+    # relative path would resolve against that shell's cwd, not ours.
+    target_dir = os.path.abspath(cwd or os.getcwd())
+    if name:
+        # T916 item 4: a second live "Carmack" means inbox traffic routed by
+        # name reaches whichever registered first (b9278515; 37a37ec8 landed
+        # on the wrong seat). A live holder refuses the spawn. A holder whose
+        # session_pid a later registration owns is not a seat any more (the
+        # roster calls it superseded): its record is moved aside, as
+        # `register --takeover` does for a dead ghost.
+        from . import naming
+        holder = naming.is_name_taken(name)
+        if holder:
+            try:
+                held = json.loads((config.get_root() / "agents" / f"{holder}.json").read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                held = {}
+            if not _superseded_by_later_registration(holder, held):
+                print(f"SPAWN REFUSED: the name {name!r} is held by live seat {holder}. "
+                      "Nothing was spawned. Pick another --name, or retire that seat first.")
+                sys.exit(2)
+            backup = _evict_agent_records(holder)
+            print(f"  Name {name!r} was held by superseded record {holder[:8]}; moved to {backup}/.")
+    # Every refusal runs BEFORE --worktree creates anything, so a refused spawn
+    # leaves no worktree behind (fix cycle 1, F-2). The trust check is asked
+    # about the path the worktree WILL have; the write waits until it exists,
+    # because the key it writes is that worktree's own git root.
+    if not exec_cmd:  # only a claude launch has a trust menu to hang on
+        future = os.path.join(target_dir, ".worktrees", "spawn") if worktree else target_dir
+        refusal = _ensure_folder_trusted(future, check_only=True)
+        if refusal:
+            print(refusal)
+            sys.exit(2)
     if worktree:
         target_dir = _handle_worktree(target_dir)
+    if not exec_cmd:
+        refusal = _ensure_folder_trusted(target_dir)
+        if refusal:
+            print(refusal)
+            sys.exit(2)
 
-    claude_str, resolved_model = _build_claude_cmd(model, permission_mode, additional_args, prompt, name)
+    claude_str, resolved_model = _build_claude_cmd(
+        model, permission_mode, additional_args, prompt, name, use_defaults=not exec_cmd)
+    # The split, canvas and pty routes below assemble their own claude line from additional_args.
+    if not exec_cmd:
+        additional_args = _with_default_effort(additional_args, _spawn_defaults()[1])
 
     # Build context env vars to inject into the spawned agent's environment
     context_env: dict[str, str] = {}
@@ -2635,14 +4811,15 @@ def cmd_spawn(
     # LITESUITE_PROJECT_ID — canonical name per the spatial plan; matches the
     # TS write side and hooks.py's presence reader (drift fixed 2026-08-06).
     resolved_project = project_id or os.environ.get("LITESUITE_PROJECT_ID", "")
-    resolved_tier = tier or "worker"
+    resolved_tier = tier or _roles.DEFAULT_ROLE
     if resolved_thread:
         context_env["LITEHARNESS_THREAD_ID"] = resolved_thread
     if resolved_workspace:
         context_env["LITEHARNESS_WORKSPACE_ID"] = resolved_workspace
     if resolved_project:
         context_env["LITESUITE_PROJECT_ID"] = resolved_project
-    context_env["LITEHARNESS_TIER"] = resolved_tier
+    context_env["LITEHARNESS_ROLE"] = resolved_tier
+    context_env["LITEHARNESS_TIER"] = _roles.wire_tier(resolved_tier)
     if team:
         context_env["LITEHARNESS_TEAM"] = team
 
@@ -2675,7 +4852,7 @@ def cmd_spawn(
     # one tier deep. Prefer config.get_agent_id(): LITEHARNESS_AGENT_ID is unset in
     # a hand-opened session (the same gap that silently defaults tier to "worker"),
     # so relying on the env alone would drop the link for every top-level spawn.
-    resolved_parent = os.environ.get("LITEHARNESS_AGENT_ID", "").strip() or (config.get_agent_id() or "")
+    resolved_parent = spawned_by or os.environ.get("LITEHARNESS_AGENT_ID", "").strip() or (config.get_agent_id() or "")
     if resolved_parent:
         context_env["LITEHARNESS_SPAWNED_BY"] = resolved_parent
 
@@ -2700,7 +4877,17 @@ def cmd_spawn(
     # absent (config.py:175 `if explicit:`, extension.ts `|| ""`), so the child's
     # SessionStart hook mints the id from its own session — which is the one
     # identity that cannot belong to somebody else.
-    context_env["LITEHARNESS_AGENT_ID"] = ""
+    if resume_harness_id:
+        from .resume_seat import _registry
+        from .claude_identity import transcript_identity
+        native_id = _resumed_id(additional_args)
+        if spawn_cli != "claude" or not native_id:
+            raise ValueError("Harness resume identity requires an exact Claude native session")
+        transcript_identity(_registry(resume_harness_id), native_id=native_id)
+    context_env["LITEHARNESS_AGENT_ID"] = resume_harness_id or ""
+    # A restore sets this for ITS placement only; the seat it launches must not inherit it.
+    if os.environ.get("LITEHARNESS_EXCLUDE_PANES"):
+        context_env["LITEHARNESS_EXCLUDE_PANES"] = ""
 
     # `--name` used to reach the agent only as an instruction inside the typed
     # bootstrap ("register with --name X") — which vanished whenever the
@@ -2710,26 +4897,9 @@ def cmd_spawn(
     if name:
         context_env["LITEHARNESS_REQUESTED_NAME"] = name
 
-    # Cognitive architecture — MECHANICAL delivery (RULING, Ryan 2026-08-07:
-    # "the orch flow is broken without them getting their correct prompts").
-    # Discipline-based delivery ("tell the agent to read its file") failed
-    # silently the same day the brief-below-the-fold bug did; a polymath spawn
-    # now resolves its architecture file HERE and the SessionStart hook injects
-    # the content. --cognitive overrides; otherwise --name is tried against the
-    # library, so `--name Linus` alone is enough. A plain fleet name resolving
-    # to nothing is the normal case, not an error.
-    try:
-        from . import prompts as _prompts_mod
-        _cog = _prompts_mod.resolve_cognitive_file(cognitive or name or "", resolved_tier)
-        if _cog is not None:
-            context_env["LITEHARNESS_COGNITIVE_FILE"] = str(_cog)
-        elif cognitive:
-            print(f"WARNING: --cognitive '{cognitive}' matched no file in the "
-                  f"cognitive-architectures library — agent boots WITHOUT an "
-                  f"architecture. Check the name against the library tree.")
-    except Exception as _cog_exc:  # noqa: BLE001 — never let resolution kill a spawn
-        if cognitive:
-            print(f"WARNING: cognitive architecture resolution failed ({_cog_exc!r}).")
+    # Resolved (or refused) before anything launched; see the T0463-B gate above.
+    if _cog is not None:
+        context_env["LITEHARNESS_COGNITIVE_FILE"] = str(_cog)
 
     # Inside LiteSuite (Electron): route through canvas panel IPC when available
     if split_mode:
@@ -2746,15 +4916,13 @@ def cmd_spawn(
 
     if spawn_mode == "split":
         # Spawn ALONGSIDE: split an existing canvas pane and boot the agent
-        # visibly in the new split — the multiplexer pattern (Ryan,
+        # visibly in the new split — the multiplexer pattern (the user,
         # 2026-08-06: "the whole point of the multiplexer is for the agents to
         # spawn alongside each other, in split panes"). Headless PTY is for
         # background work; when a human is watching, the fleet works on screen.
-        my_id = os.environ.get("LITEHARNESS_AGENT_ID", "").strip() or (config.get_agent_id() or "")
-        t0 = time.time()
+        my_id = resolved_parent
         agents_dir = config.get_root() / "agents"
         agents_dir.mkdir(parents=True, exist_ok=True)
-        known = {p.stem for p in agents_dir.glob("*.json")}
 
         launch_parts = ["claude"]
         if resolved_model:
@@ -2763,17 +4931,19 @@ def cmd_spawn(
         if additional_args:
             launch_parts.append(additional_args)
         launch_cmd = " ".join(launch_parts)
-        if cwd:
-            safe_dir = target_dir.replace("'", "''")
-            launch_cmd = f"Set-Location -LiteralPath '{safe_dir}'; {launch_cmd}"
+        # Always — with no --cwd, target_dir is the SPAWNER's cwd. Guarding
+        # this on `if cwd:` left the split in the Fleet pane shell's own cwd
+        # (measured 2026-09-25: pty-11's shell started in the Fleet pane's
+        # folder and only reached its --cwd through this Set-Location).
+        safe_dir = target_dir.replace("'", "''")
+        launch_cmd = f"Set-Location -LiteralPath '{safe_dir}'; {launch_cmd}"
 
-        split_res = _bridge_request("POST", "/canvas/split", {
-            "paneId": split_pane or "self",
-            "agentId": my_id,
-            "direction": split_direction,
-        })
-        new_session = split_res.get("newSessionId")
-        mode_label = "split pane"
+        spawn_t0 = datetime.now(timezone.utc)
+        split_res = _place_split(split_pane, my_id, split_direction, cwd=target_dir)
+        new_session = (split_res.get("newSessionId")
+                       if not split_res.get("error") and split_res.get("ok") is not False else None)
+        placed_pane = split_res.get("paneId")
+        mode_label = "new terminal pane" if split_res.get("newPane") else "split pane"
         brief_via_env = False
         spawned_leaf_id = None
         actual_spawn_mode = "split"
@@ -2792,10 +4962,8 @@ def cmd_spawn(
             new_leaf = split_res.get("newLeafId")
             if new_leaf:
                 env_delivery["LITESUITE_LEAF_ID"] = str(new_leaf)
-            if split_pane and not str(split_pane).startswith("self"):
-                # Only when the caller named the panel do we KNOW the pane id —
-                # the split response does not echo the resolved alias back.
-                env_delivery["LITESUITE_PANE_ID"] = str(split_pane)
+            if placed_pane:
+                env_delivery["LITESUITE_PANE_ID"] = str(placed_pane)
             # Brief travels as a FILE + env pointer so the SessionStart hook
             # injects it into context (the guaranteed-delivery channel) instead
             # of racing the TUI via a second typed message.
@@ -2811,16 +4979,10 @@ def cmd_spawn(
                 brief_via_env = True
             spawned_leaf_id = new_leaf
             if name:
-                # Optimistic name-on-tab: the tab shows the agent's name the
-                # instant the split exists, seconds before the agent boots and
-                # its registration re-asserts it (hooks.register_presence).
-                try:
-                    _bridge_request("POST", "/canvas/rename-terminal", {
-                        "sessionId": str(new_session),
-                        "title": name,
-                    })
-                except Exception:
-                    pass  # cosmetic — never let a rename fail a spawn
+                # Optimistic title until registration asserts the accepted name.
+                rename_error = _rename_canvas_seat(str(new_session), name)
+                if rename_error:
+                    print(f"Warning: canvas title not updated: {rename_error}; registration will retry", file=sys.stderr)
             env_sets = "; ".join(
                 f"$env:{k}='{str(v).replace(chr(39), chr(39) * 2)}'"
                 for k, v in env_delivery.items()
@@ -2833,7 +4995,7 @@ def cmd_spawn(
             # typed launch so the agent renders color regardless of how the
             # host app was started; COLORTERM advertises what xterm.js truly is.
             env_hygiene = (
-                "Remove-Item Env:NO_COLOR -ErrorAction SilentlyContinue; "
+                "$env:NO_COLOR=$null; "
                 "$env:COLORTERM='truecolor'"
             )
             env_sets = f"{env_hygiene}; {env_sets}" if env_sets else env_hygiene
@@ -2850,71 +5012,125 @@ def cmd_spawn(
                 print(f"Error: could not launch claude in the split — {w.get('error', 'write failed')}")
                 sys.exit(1)
         else:
-            # Fallback: a fresh visible claude pane (auto-focused) — still on
-            # screen alongside, just not a split of the caller's pane.
-            print(f"  Split unavailable ({split_res.get('error', 'no result')}) — falling back to /canvas/claude")
-            claude_res = _bridge_request("POST", "/canvas/claude", {
-                "cwd": target_dir,
-                **({"model": resolved_model} if resolved_model else {}),
-            })
-            new_session = claude_res.get("session_id")
-            mode_label = "canvas pane (split fallback)"
-            actual_spawn_mode = "canvas"
-            if not new_session:
-                print(f"Error: split spawn failed — {claude_res.get('error', claude_res)}")
-                sys.exit(1)
+            # Placement exhausted safe options or creation is uncertain. Never
+            # start another seat after an ambiguous failure.
+            print(_split_refusal(split_res, split_pane))
+            sys.exit(2 if split_res.get("error") == "grid_full" else 1)
 
-        print(f"Spawned Claude session ({mode_label}, visible):")
+        # "Launched", not "Spawned": until the seat registers nothing proves it
+        # booted (T916-E: pty-4 died silently under a "Spawned … visible").
+        print(f"Launching claude in a {mode_label}; registration/resume identity unverified:")
         print(f"  Canvas session: {new_session}")
         print(f"  Directory: {target_dir}")
 
         # The agent registers itself via hooks; only then do we know its UUID.
+        # 🔴 T916 item 6: match ONLY on the canvas session THIS spawn minted
+        # (the hook records LITESUITE_CANVAS_SESSION as canvas_session_id).
+        # "Any presence file newer than t0" adopted whichever agent in the
+        # fleet registered next: 2026-09-25 16:31 GripSmith's `--name Carmack`
+        # spawn claimed PassLink's worker 5355bb64, sent it GripSmith's brief
+        # (37a37ec8) and stamped tier=reviewer into its presence file.
+        # A `--resume <id>` seat keeps its old canvas_session_id (the hook
+        # never downgrades it, since an env pane may be inherited), so it is
+        # adopted BY ID instead, once it has registered after this spawn began
+        # (T916 B-1, Linus round 2 option a). The write below then points its
+        # canvas_session_id at this new pane. `--continue` and a bare
+        # `--resume` name no id: they fall to the canvas match and, if the seat
+        # kept an old pane, end in SPAWN FAILED. Loud, not wrong.
+        resume_id = resume_harness_id or _resumed_id(additional_args)
         new_uuid = None
         deadline = time.time() + 90
-        while time.time() < deadline:
-            for p in agents_dir.glob("*.json"):
-                if p.stem in known:
-                    continue
-                if p.stat().st_mtime >= t0 - 1:
-                    new_uuid = p.stem
-                    break
+        while new_session and time.time() < deadline:
+            if resume_id:
+                new_uuid = resume_id if _registered_since(resume_id, spawn_t0) else None
+            else:
+                new_uuid = _find_spawned_presence("canvas_session_id", str(new_session))
             if new_uuid:
                 break
             time.sleep(2)
 
         if not new_uuid:
             print(
-                "  Registration: NOT DETECTED within 90s — deliver the brief "
-                "manually via inbox once the agent appears in discover"
+                f"SPAWN FAILED: no seat registered from canvas session {new_session} "
+                "within 90s. Do not report it as spawned. The pane may hold a dead or "
+                "stuck claude; look at it, then free it with "
+                f"`liteharness pty-kill {new_session}` before spawning again."
             )
-            return
+            sys.exit(1)
 
-        print(f"  Agent ID: {new_uuid}")
+        # Report resumable success only after persisting the actual native identity.
         from . import naming
-        if name and not naming.get_override(new_uuid) and not naming.is_name_taken(name, exclude_id=new_uuid):
-            naming.set_override(new_uuid, name)
+        name_refused = False
+        if name and not naming.get_override(new_uuid):
+            if naming.is_name_taken(name, exclude_id=new_uuid):
+                name_refused = True
+            else:
+                naming.set_override(new_uuid, name)
+        if name:
+            # A holder may have appeared during launch. Do not restore the
+            # rejected request from the newly registered seat's presence row.
+            resolved_name = (naming.generate_name(new_uuid) if name_refused
+                             else naming.get_name(new_uuid))
         ppath = agents_dir / f"{new_uuid}.json"
         try:
             pdata = json.loads(ppath.read_text(encoding="utf-8"))
             if name:
-                pdata["name"] = naming.get_name(new_uuid)
+                pdata["name"] = resolved_name
             if my_id and not pdata.get("spawned_by"):
                 pdata["spawned_by"] = my_id
-            if resolved_tier and resolved_tier != "worker":
-                pdata["tier"] = resolved_tier
+            if resolved_tier and resolved_tier != _roles.DEFAULT_ROLE:
+                pdata.update(_roles.presence_fields(resolved_tier))
             pdata["spawn_mode"] = actual_spawn_mode
             pdata["canvas_session_id"] = new_session
             # Spatial identity: presence.pane_id is what the bridge's self-alias
             # resolver reads — writing it here means agents spawned INTO the
             # panel can themselves split it via paneId "self" (the multiplexer
             # compounds instead of dead-ending at one generation).
-            if split_pane and not str(split_pane).startswith("self") and not pdata.get("pane_id"):
-                pdata["pane_id"] = str(split_pane)
+            if placed_pane:
+                pdata["pane_id"] = str(placed_pane)
+                if isinstance(pdata.get("spatial"), dict):
+                    pdata["spatial"]["pane_id"] = str(placed_pane)
             if spawned_leaf_id and not pdata.get("leaf_id"):
                 pdata["leaf_id"] = str(spawned_leaf_id)
             config.atomic_write_json(ppath, pdata)
-        except (json.JSONDecodeError, OSError):
-            pass
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"SPAWN INCOMPLETE: session {new_session} registered as {new_uuid}, but identity update failed: {exc}")
+            sys.exit(1)
+        try:
+            from .claude_identity import ClaudeTranscriptPending, record_registered_name
+            if pdata.get('cli') not in ('claude-code', 'claude'):
+                raise ValueError('Registered native CLI is not Claude')
+            while True:
+                try:
+                    record_registered_name(pdata)
+                    break
+                except ClaudeTranscriptPending:
+                    # SessionStart can publish presence before Claude creates
+                    # its transcript. Spend only the registration budget left;
+                    # ambiguity, contradictions and index errors never retry.
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        raise
+                    if (not _registered_since(new_uuid, spawn_t0)
+                            or not _owned_runtime_owner_live(new_uuid, pdata)):
+                        raise ValueError('Registered Claude owner is stale, exited or PID-reused')
+                    time.sleep(min(0.25, remaining))
+                    if time.time() >= deadline:
+                        raise
+                    current = json.loads(ppath.read_text(encoding='utf-8'))
+                    identity = ('agent_id', 'canvas_session_id', 'native_session_id', 'transcript_path',
+                                'session_pid', 'session_process_started_at', 'registered_at',
+                                'cli', 'name', 'cwd', 'backend', 'model')
+                    if (not isinstance(current, dict)
+                            or any(current.get(key) != pdata.get(key) for key in identity)
+                            or not _owned_runtime_owner_live(new_uuid, current)):
+                        raise ValueError('Registered Claude identity changed or owner exited while awaiting transcript')
+                    pdata = current
+        except (ValueError, OSError) as exc:
+            print(f"SPAWN INCOMPLETE: session {new_session} registered as {new_uuid}, but saved-name/native identity is unavailable: {exc}; inspect, do not relaunch")
+            sys.exit(1)
+        print(f"Spawned: registered and resumable as {new_uuid}")
+        print(f"  Agent ID: {new_uuid}")
 
         if brief_via_env:
             # Brief rode LITEHARNESS_SPAWN_BRIEF (file + env in the typed launch).
@@ -2948,7 +5164,9 @@ def cmd_spawn(
             )
             print(f"  Brief delivered via inbox ({msg_id})")
         if name:
-            print(f"  Name: {name}")
+            # The name the seat ACTUALLY holds — the hook keeps a generated one
+            # if the requested name was taken between our check and its boot.
+            print(f"  Name: {naming.get_name(new_uuid)}")
         return
 
     if spawn_mode == "canvas":
@@ -2963,6 +5181,12 @@ def cmd_spawn(
         bootstrap = _generate_bootstrap(resolved_model, name, prompt, target_dir, context_env)
         brief_path = _write_spawn_brief(bootstrap)
         context_env["LITEHARNESS_SPAWN_BRIEF"] = str(brief_path)
+        # The session id only exists after /pty/create, but env is fixed AT
+        # create, so the seat is tagged with a token minted here instead; its
+        # presence records it as provisional_id, which is what turn_seen reads.
+        import uuid as _uuid
+        spawn_token = f"canvas-spawn-{_uuid.uuid4().hex[:12]}"
+        context_env["LITEHARNESS_PROVISIONAL_ID"] = spawn_token
 
         canvas_parts = ["claude"]
         if resolved_model:
@@ -2987,14 +5211,14 @@ def cmd_spawn(
         agents_dir = config.get_root() / "agents"
         agents_dir.mkdir(parents=True, exist_ok=True)
         presence_path = agents_dir / f"{agent_id}.json"
-        presence_path.write_text(json.dumps({
+        config.atomic_write_json(presence_path, {
             "agent_id": agent_id,
             "spawn_mode": "canvas",
             "canvas_session_id": session_id,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "name": name,
             "model": resolved_model,
-        }, indent=2), encoding="utf-8")
+        })
 
         print(f"Spawned Claude session (canvas mode):")
         print(f"  Agent ID: {agent_id}")
@@ -3014,12 +5238,9 @@ def cmd_spawn(
             if not r.get("ok"):
                 raise RuntimeError(r.get("error", "pty/write failed"))
 
-        def _canvas_read() -> str:
-            r = _bridge_request("POST", "/pty/read", {"session_id": session_id, "lines": 40})
-            return str(r.get("output", "")) if r.get("ok") else ""
-
+        t0 = time.time()
         status = _deliver_prompt(
-            _canvas_write, _canvas_read, brief_path,
+            _canvas_write, lambda: _turn_seen_since("provisional_id", spawn_token, t0), brief_path,
             nudge=_SPAWN_NUDGE + canvas_line,
             fallback=bootstrap + canvas_line,
             boot_timeout=15,
@@ -3059,12 +5280,29 @@ def cmd_spawn(
             brief_path = _write_spawn_brief(bootstrap)
             context_env["LITEHARNESS_SPAWN_BRIEF"] = str(brief_path)
 
+        program, asked_backend, asked_model, asked_thinking = (
+            _spawn_exec_request(model, exec_cmd) if exec_cmd else ("", None, None, None))
         agent_id = f"pty-{int(time.time())}-{os.getpid()}"
         # The daemon session id, passed through so the agent's own presence
         # records it — that link is what lets `kill <UUID>` find the daemon
         # session (the provisional pty-* record and the real UUID record were
         # otherwise never joined, making agents unkillable by their UUID).
         context_env["LITEHARNESS_PROVISIONAL_ID"] = agent_id
+        # The seat may register before spawn returns: its claim requires this row.
+        # Also supplies spawn_mode so send-input auto-routes.
+        agents_dir = config.get_root() / "agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        presence_path = agents_dir / f"{agent_id}.json"
+        config.atomic_write_json(presence_path, {
+            "agent_id": agent_id,
+            "spawn_mode": "pty",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            # A placeholder must not claim the owned seat's name without its PID:
+            # strict registration would refuse the real child as a conflicting owner.
+            "name": agent_id if program == "litetui" else name,
+            "model": resolved_model,
+        })
+
         result = pty_daemon.send_command({
             "cmd": "spawn",
             "agent_id": agent_id,
@@ -3075,20 +5313,33 @@ def cmd_spawn(
         })
 
         if not result.get("ok"):
+            presence_path.unlink(missing_ok=True)
             print(f"Error: {result.get('error', 'unknown')}")
             sys.exit(1)
 
-        # Pre-create presence file with spawn_mode so send-input auto-routes
-        agents_dir = config.get_root() / "agents"
-        agents_dir.mkdir(parents=True, exist_ok=True)
-        presence_path = agents_dir / f"{agent_id}.json"
-        presence_path.write_text(json.dumps({
-            "agent_id": agent_id,
-            "spawn_mode": "pty",
-            "started_at": datetime.now(timezone.utc).isoformat(),
-            "name": name,
-            "model": resolved_model,
-        }, indent=2), encoding="utf-8")
+        if program == "litetui":
+            try:
+                try:
+                    why = _verify_pty_seat(agent_id, config.get_root(), backend=asked_backend,
+                                           model=asked_model, thinking=asked_thinking)
+                except Exception as exc:
+                    why = f"SEAT FAILED VERIFY: {agent_id}: {exc}"
+                if why:
+                    print(f"SPAWN REFUSED: {why}")
+                    try:
+                        killed = pty_daemon.send_command({
+                            "cmd": "kill", "agent_id": agent_id,
+                            "origin": {"source": "liteharness-spawn-floor", "actor_id": resolved_parent},
+                        })
+                        if not killed.get("ok"):
+                            raise RuntimeError(killed.get("error", "daemon did not confirm kill"))
+                    except Exception as exc:
+                        print(f"FATAL CLEANUP FAILED for PTY {agent_id}: {exc}")
+                    sys.exit(2)
+            finally:
+                # The UUID row owns a verified join. On refusal, remove the
+                # launcher's placeholder even when daemon cleanup itself failed.
+                presence_path.unlink(missing_ok=True)
 
         kind = "process" if exec_cmd else "Claude session"
         print(f"Spawned {kind} (PTY mode):")
@@ -3113,16 +5364,9 @@ def cmd_spawn(
                 if not r.get("ok"):
                     raise RuntimeError(r.get("error", "send-input failed"))
 
-            def _pty_read() -> str:
-                r = pty_daemon.send_command({
-                    "cmd": "read-output",
-                    "agent_id": agent_id,
-                    "lines": 40,
-                })
-                return str(r.get("output", "")) if r.get("ok") else ""
-
+            t0 = time.time()
             status = _deliver_prompt(
-                _pty_write, _pty_read, brief_path,
+                _pty_write, lambda: _turn_seen_since("provisional_id", agent_id, t0), brief_path,
                 nudge=_SPAWN_NUDGE,
                 fallback=bootstrap,
                 boot_timeout=45,
@@ -3135,7 +5379,8 @@ def cmd_spawn(
         # stays on argv here — no PTY channel exists to type into.
         term_env = {**os.environ, **context_env}
         if sys.platform == "win32":
-            spawn_cmd = f'start wt -d "{target_dir}" cmd /k {claude_str}'
+            wt_title = name or "agent"
+            spawn_cmd = f'start wt --title "{wt_title}" --suppressApplicationTitle -d "{target_dir}" cmd /k {claude_str}'
             subprocess.Popen(
                 spawn_cmd, shell=True, env=term_env,
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
@@ -3513,6 +5758,47 @@ def cmd_codex_desktop_target(window_handle: int | None = None) -> None:
     print(f"Codex Desktop target set: {selected.get('handle')} -> {target_path}")
 
 
+def cmd_stop_watch(args: list[str]) -> None:
+    """`liteharness stop-watch on|off|add|remove|list` (T660).
+
+    The flag is separate from the watch list on purpose: turning forwarding off
+    must not cost anyone their list, and turning it on must not start forwarding
+    for seats nobody asked about.
+    """
+    from . import stop_forward
+
+    sub = args[0] if args else "list"
+    if sub == "on":
+        stop_forward.set_enabled(True)
+        print("stop forwarding: ENABLED")
+    elif sub == "off":
+        stop_forward.set_enabled(False)
+        print("stop forwarding: disabled")
+    elif sub == "add":
+        if len(args) < 3:
+            print("Usage: liteharness stop-watch add <seat-id> <orchestrator-id>")
+            sys.exit(1)
+        stop_forward.add_watch(args[1], args[2])
+        print(f"watching {args[1][:8]} -> {args[2][:8]}")
+    elif sub == "remove":
+        if len(args) < 2:
+            print("Usage: liteharness stop-watch remove <seat-id> [orchestrator-id]")
+            sys.exit(1)
+        stop_forward.remove_watch(args[1], args[2] if len(args) > 2 else None)
+        print(f"stopped watching {args[1][:8]}")
+    elif sub == "list":
+        data = stop_forward.load()
+        print(f"enabled: {data.get('enabled')}")
+        watch = data.get("watch") or {}
+        if not watch:
+            print("  (no seats watched)")
+        for seat, watchers in sorted(watch.items()):
+            print(f"  {seat} -> {', '.join(watchers)}")
+    else:
+        print("Usage: liteharness stop-watch on|off|add|remove|list")
+        sys.exit(1)
+
+
 def cmd_pty_list() -> None:
     """List all PTY sessions."""
     from . import pty_daemon
@@ -3538,68 +5824,138 @@ def cmd_pty_list() -> None:
         print(f"  [{status}] {s['agent_id']} ({name}) — {s.get('cwd', '?')}")
 
 
-def cmd_pty_kill(agent_id: str) -> None:
-    """Kill an agent session — universal routing, not just the pty daemon.
+def _resolve_kill_target(arg: str) -> tuple[str, dict, list[str]]:
+    """(agent id, presence, ambiguous ids) for a UUID, a canvas session (pty-N-ts), a canvas
+    provisional id (canvas-<sid>) or a daemon id (pty-<ts>-<pid>).
 
-    Accepts a real agent UUID, a daemon session id (pty-*), or a canvas
-    provisional id (canvas-*). Resolution order:
-      1. presence.canvas_session_id      -> bridge DELETE /pty/<sid>
-      2. daemon id (given or linked)     -> pty daemon kill
-      3. presence.session_pid            -> OS kill (last resort)
-    The old daemon-only version reported "session not found" for every
-    canvas agent and every UUID (the provisional pty-* record and the real
-    UUID presence were never linked) — reaping then required a manual
-    taskkill by session_pid (orch E2E, 2026-08-06).
+    A canvas session id looks like a daemon id and has no presence file of its
+    own, so a bare `pty-14-…` used to load {} and find no route (T916 item 7).
+    The real seat's presence carries it as canvas_session_id or provisional_id.
+    More than one seat carrying the id is AMBIGUOUS (a pty child can inherit
+    its daemon-starter's LITESUITE_CANVAS_SESSION): all of them are returned
+    and nothing is picked (Linus M-3).
+    """
+    agents_dir = config.get_root() / "agents"
+    direct = agents_dir / f"{arg}.json"
+    sid = arg[len("canvas-"):] if arg.startswith("canvas-") else arg
+    found: list[tuple[str, dict]] = []
+    for p in agents_dir.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if p == direct or data.get("canvas_session_id") == sid or data.get("provisional_id") == arg:
+            found.append((p.stem, data))
+    # The seat's own UUID record beats the spawner's provisional pty-/canvas- one.
+    seats = [f for f in found if not f[0].startswith(("pty-", "canvas-"))] or found
+    if len(seats) > 1:
+        return arg, {}, sorted(f[0] for f in seats)
+    return (*seats[0], []) if seats else (arg, {}, [])
+
+
+def _live_owner_pid(presence: dict) -> int | None:
+    """presence.session_pid, only while it is still the process that registered.
+
+    Never presence.pid: that is the SessionStart hook's own process, dead within
+    milliseconds, and its number is free for Windows to hand to anything else.
+    A session_pid is trusted only if that process was created BEFORE the seat
+    registered; a later create time means the number was reused. registered_at,
+    not started_at: started_at survives a resume, whose claude is newer (T916 fix
+    cycle 1, Linus M-2).
+    """
+    import psutil
+    if presence.get("exited_at"):  # T0236: swept offline, or self-declared exit: process is gone
+        return None
+    try:
+        pid = int(presence.get("session_pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        created = psutil.Process(pid).create_time()
+        registered = datetime.fromisoformat(
+            str(presence.get("registered_at") or presence.get("started_at"))
+        ).timestamp()
+    except (psutil.Error, ValueError, TypeError):
+        return None
+    return pid if created <= registered + 5 else None
+
+
+def _kill_pid_tree(pid: int) -> bool:
+    try:
+        if sys.platform == "win32":
+            # Not `taskkill /T`: it follows stale ParentProcessIds through pid
+            # reuse and can reach the PTY daemon (T1337, proctree.py).
+            from .proctree import kill_true_tree
+            return kill_true_tree(pid)
+        os.kill(pid, 15)
+        return True
+    except Exception:
+        return False
+
+
+def cmd_pty_kill(agent_id: str) -> None:
+    """Kill an agent session: its claude process first, then its terminal.
+
+    Accepts a real agent UUID, a canvas session id (pty-N-ts), a canvas
+    provisional id (canvas-*) or a daemon id (pty-<ts>-<pid>); each resolves to
+    the seat's presence (_resolve_kill_target). Every route that applies runs:
+      1. session_pid (owning claude, reuse-checked) -> OS tree kill
+      2. canvas_session_id                          -> bridge DELETE /pty/<sid>
+      3. daemon id (given or linked provisional)    -> pty daemon kill
+    The claude goes first because closing the shell under it can leave it
+    running with no terminal.
     """
     from . import pty_daemon
 
-    presence: dict = {}
-    presence_path = config.get_root() / "agents" / f"{agent_id}.json"
-    if presence_path.exists():
-        try:
-            presence = json.loads(presence_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            presence = {}
-
+    resolved, presence, ambiguous = _resolve_kill_target(agent_id)
+    if ambiguous:
+        print(f"Error: {agent_id} matches {len(ambiguous)} seats: {', '.join(ambiguous)}. "
+              "Nothing was killed. Kill one by its agent id.")
+        sys.exit(1)
     killed_via: list[str] = []
 
-    # 1. Canvas session via the bridge
-    canvas_sid = presence.get("canvas_session_id") or (
-        agent_id[len("canvas-"):] if agent_id.startswith("canvas-") else None
-    )
+    owner = _live_owner_pid(presence)
+    if owner:
+        from .seat_lifecycle import append, identity
+        append({"event": "kill_requested", **identity(presence),
+                "owner": "liteharness-cli", "origin": {
+                    "source": "pty-kill:OS-process-tree", "actor_id": config.get_agent_id()}})
+    if owner and _kill_pid_tree(owner):
+        killed_via.append(f"session_pid {owner}")
+
+    # A pane is closed only for a seat that runs in one, or when the caller
+    # named the pane. A pty child can carry an INHERITED canvas_session_id,
+    # the pane of whoever started the daemon, which is not its own (M-3).
+    named_sid = agent_id[len("canvas-"):] if agent_id.startswith("canvas-") else agent_id
+    canvas_sid = presence.get("canvas_session_id")
+    if not (canvas_sid and (presence.get("spawn_mode") in ("canvas", "split") or canvas_sid == named_sid)):
+        canvas_sid = agent_id[len("canvas-"):] if agent_id.startswith("canvas-") else None
     if canvas_sid:
-        result = _bridge_request("DELETE", f"/pty/{canvas_sid}", None)
+        result = _bridge_request("DELETE", f"/pty/{canvas_sid}", None,
+                                 lifecycle_origin="liteharness-pty-kill")
         if result.get("success") or result.get("ok"):
             killed_via.append(f"canvas session {canvas_sid}")
 
-    # 2. Daemon session (direct id or the linked provisional)
-    daemon_id = agent_id if agent_id.startswith("pty-") else presence.get("provisional_id", "")
-    if daemon_id and str(daemon_id).startswith("pty-") and pty_daemon.is_daemon_running():
-        result = pty_daemon.send_command({"cmd": "kill", "agent_id": daemon_id})
+    daemon_id = presence.get("provisional_id") or (agent_id if agent_id.startswith("pty-") else "")
+    if (daemon_id and str(daemon_id).startswith("pty-") and daemon_id != canvas_sid
+            and pty_daemon.is_daemon_running()):
+        result = pty_daemon.send_command({"cmd": "kill", "agent_id": daemon_id,
+                                          "origin": {"source": "liteharness-pty-kill",
+                                                     "actor_id": config.get_agent_id()}})
         if result.get("ok"):
             killed_via.append(f"daemon session {daemon_id}")
 
-    # 3. OS-level fallback by owning PID
-    if not killed_via:
-        session_pid = presence.get("session_pid")
-        if session_pid:
-            try:
-                import subprocess as _sp
-                if sys.platform == "win32":
-                    _sp.run(["taskkill", "/PID", str(session_pid), "/T", "/F"],
-                            capture_output=True, timeout=15)
-                else:
-                    os.kill(int(session_pid), 15)
-                killed_via.append(f"session_pid {session_pid}")
-            except Exception:
-                pass
-
+    label = agent_id if resolved == agent_id else f"{agent_id} ({resolved})"
     if killed_via:
-        print(f"Killed {agent_id} via {', '.join(killed_via)}")
+        print(f"Killed {label} via {', '.join(killed_via)}")
     else:
         print(
-            f"Error: no kill route found for {agent_id} — no canvas session, "
-            f"no daemon session, no live session_pid in presence."
+            f"Error: no kill route found for {label} — no live session_pid, "
+            f"no canvas session and no daemon session."
         )
         sys.exit(1)
 
@@ -3610,7 +5966,7 @@ def _dedupe_by_session_pid(agents: list) -> tuple:
     `/resume` boots with a throwaway session id, SessionStart registers it, then
     the resume adopts the real id and registers AGAIN -- two rows, one process,
     ~13 seconds apart (measured 2026-08-19: pid 61112 GrimShard 14:56:31 then
-    Sentinel 14:56:45; pid 269264 LongRivet 14:56:08 then OpenBolt 14:56:20).
+    the orchestrator 14:56:45; pid 269264 LongRivet 14:56:08 then OpenBolt 14:56:20).
 
     The existing liveness check cannot catch this: BOTH rows carry the same
     LIVE pid, so `_pid_alive` is correctly True for each. A filter that asks
@@ -3700,11 +6056,27 @@ def cmd_discover(count: int = 100, include_all: bool = False) -> None:
             agents.append(agent)
         except (json.JSONDecodeError, OSError, ValueError) as exc:
             # An unreadable presence file used to vanish here without a word, so a
-            # live agent simply stopped existing in the roll call. Sentinel's own
+            # live agent simply stopped existing in the roll call. the orchestrator's own
             # file was torn by a concurrent write and it took reading the raw bytes
             # to notice. A count that silently omits its failures is not a count.
             unreadable.append(f"{f.name}: {type(exc).__name__}")
             continue
+
+    if include_all:
+        current_ids = {a.get("agent_id") for a in agents}
+        for retired in (config.get_root() / "retired-agents").glob("*.json"):
+            try:
+                row = json.loads(retired.read_text(encoding="utf-8"))
+                if row.get("agent_id") not in current_ids:
+                    row["_retired_identity"] = True  # archive, not proof of observed exit
+                    row["_age_seconds"] = now - datetime.fromisoformat(row["retired_at"]).timestamp()
+                    agents.append(row)
+            except (OSError, ValueError, KeyError):
+                unreadable.append(f"retired/{retired.name}: unreadable")
+
+    # Parent tier is lineage evidence, even when its row is stale or outside the
+    # display limit. Capture it before filtering so restarted children stay visible.
+    orchestrator_ids = {a.get("agent_id") for a in agents if _roles.row_role(a, "") == "orchestrator"}
 
     # Sort by most recent, then apply liveness filter (unless include_all).
     agents.sort(key=lambda a: a.get("_age_seconds", float("inf")))
@@ -3764,6 +6136,12 @@ def cmd_discover(count: int = 100, include_all: bool = False) -> None:
         print(f"  ({len(superseded)} superseded by a later registration on the same PID:",
               ", ".join(f"{_naming.get_name(a.get('agent_id',''))}/{a.get('session_pid')}"
                         for a in superseded) + ")")
+    from .seat_lifecycle import records as lifecycle_records, latest_for, log_path
+    try:
+        death_records = lifecycle_records() if include_all else []
+    except (OSError, ValueError) as exc:
+        print(f"WARNING: lifecycle evidence unavailable: {exc}")
+        death_records = []
     for a in agents:
         age = int(a.get("_age_seconds", 0))
         if age < 60:
@@ -3777,7 +6155,11 @@ def cmd_discover(count: int = 100, include_all: bool = False) -> None:
         # session_pid means the watcher is orphaned and the agent is a ghost.
         # The old rule was `age < 43200` (12h), so a corpse read as [active]
         # for half a day.
-        if a.get("exited_at"):
+        if a.get("_retired_identity"):
+            status = "ghost-archived"
+        elif a.get("status") == "offline":
+            status = "offline"
+        elif a.get("exited_at"):
             status = "exited"
         elif _is_live(a):
             status = "active"
@@ -3785,6 +6167,11 @@ def cmd_discover(count: int = 100, include_all: bool = False) -> None:
             status = "ghost"
         from . import naming
         agent_name = naming.get_name(a.get('agent_id', ''))
+        loop2_flag = (
+            "  ⚠ started by the orchestrator but not an owner (THE LOOP 2)"
+            if a.get("spawned_by") in orchestrator_ids and _roles.row_role(a, "") != "owner"
+            else ""
+        )
 
         # Show spawn mode and handle info
         spawn_mode = a.get("spawn_mode", "")
@@ -3801,7 +6188,7 @@ def cmd_discover(count: int = 100, include_all: bool = False) -> None:
             if spawn_mode == "pty":
                 handle_info = f" pty{handle_info}"
 
-        tier = a.get("tier", "worker")
+        tier = _roles.row_role(a)
         # Show spatial data if available
         spatial = a.get("spatial", {})
         spatial_info = ""
@@ -3809,7 +6196,11 @@ def cmd_discover(count: int = 100, include_all: bool = False) -> None:
             spatial_info += f" pane={spatial['pane_id']}"
         if spatial.get("leaf_id"):
             spatial_info += f" leaf={spatial['leaf_id'][:8]}"
-        print(f"  [{status}] {agent_name} ({a.get('agent_id', '?')}) {tier} {a.get('cli', '?')}/{a.get('model', '?')} — {age_str}{handle_info}{spatial_info}")
+        thinking = f" think:{a['thinking_level']}" if a.get("thinking_level") else ""
+        parent = f" spawned by {a['spawned_by']}" if a.get("spawned_by") else ""
+        evidence = latest_for(a, death_records) if status != "active" else None
+        lifecycle_link = f" lifecycle={log_path()}#{evidence['record_id']}" if evidence else ""
+        print(f"  [{status}] {agent_name} ({a.get('agent_id', '?')}) {tier} {a.get('cli', '?')}/{a.get('model', '?')}{thinking} — {age_str}{handle_info}{spatial_info}{parent}{loop2_flag}{lifecycle_link}")
 
 
 def cmd_rag() -> None:
@@ -3997,16 +6388,32 @@ def main() -> None:
         print("Commands:")
         print("  bootstrap <path>               Bootstrap harness for a project (global init + scaffold)")
         print("  init                           Initialize LiteHarness (global only)")
+        print("  owner-handoff --memory DIR     An owner's rolling self-handoff: check NOW.md, commit it and")
+        print("                                 DOMAIN.md, print /compact and the reload pointer")
         print("  install-statusline             Install ONLY the status line (for callers that")
         print("                                 already wrote their own hooks, e.g. the wizard)")
         print("  update-scripts [--cli name]    Update watcher scripts for Codex/Copilot")
         print("  status                         Show status")
         print("  send <to> <message>            Send a message")
+        print("  clerk <command>               Opt-in clerk: enable/start/status/disable/forward/digest")
         print("  list                           List inbox messages")
         print("  inbox [N] [--all] [--agent ID]  (--agent-id is an accepted alias; an UNKNOWN flag is rejected,")
         print("                                 never ignored) Read-only inbox view: full bodies, new+cur+done, newest N")
         print("  discover [count]               Discover active agents")
+        print("  handoffs --audit [--format table|json|both] [--out FILE] [--writable-legacy]")
+        print("                                 Read-only inventory of legacy handoff files + owner resolution")
+        print("  index --check --project ROOT   Check ROOT/AGENT_INDEX.md: exit 1 on a missing index, >12000 chars,")
+        print("                                 or a dead [text](target) markdown link (fenced code blocks are skipped)")
+        print("  lore --check [--file PATH]     Check the lore file (default ~/.liteharness/lore.md, config lore_file,")
+        print("                                 env LITEHARNESS_LORE_FILE): exit 1 over 2400 chars or over 4 '## ' sections")
         print("  spawn [options]                Spawn a new Claude Code session")
+        print("  litetui [--agent-id ID] <verb>  LiteTUI GUI JSONL control (litetui --help)")
+        print("  fleet-check --backend B --model M --thinking-level T | --agent-id ID [--backend B] [--wait S] [--allow-silent]")
+        print("              [--expect-model M] [--expect-thinking T]")
+        print("                                 Check a launch (or a live seat) against the fleet floor")
+        print("  ask-seat <Name|id> \"question\" [--wake [--yes]] [--model M] [--from ID]")
+        print("                                 Ask a past (not live) seat one question, answered from its saved")
+        print("                                 transcript; the answer is printed and mailed as an ANSWER")
         print("  sessions <cmd> [options]       Save/restore terminal agent sessions")
         # 🔴 TWO HELP TEXTS FOR ONE COMMAND. Keep them equal to register's own
         # usage line (search "Usage: liteharness register"), because they drift and
@@ -4020,6 +6427,7 @@ def main() -> None:
         print("           [--takeover] [--session-pid PID]")
         print("           [--pane-id PANE] [--leaf-id LEAF] [--session-id SID] [--thread-id TID]")
         print("           [--workspace-id WID] [--project-id PID] [--canvas-session CSID]")
+        print("           [--thinking-level LEVEL] [--backend BACKEND] [--spawned-by AGENT_ID]")
         print("                                 Update agent presence info with spatial awareness data")
         print("  query-patterns [--top N] [--format text|json] [--query STR]")
         print("                                 Query task patterns (BM25)")
@@ -4063,6 +6471,7 @@ def main() -> None:
         print("  pty-daemon                     Start the PTY daemon (background process)")
         print("  send-input <agent-id> <text>   Send text to a PTY session's stdin")
         print("  read-output <agent-id> [lines] Read recent output from a PTY session")
+        print("  stop-watch on|off|add|remove|list  Forward Stop events to a watcher")
         print("  pty-list                       List all PTY sessions")
         print("  pty-kill <agent-id>            Kill a PTY session")
         print()
@@ -4081,15 +6490,27 @@ def main() -> None:
 
     cmd = sys.argv[1]
 
-    if cmd == "bootstrap":
+    if cmd == "litetui":
+        from .litetui_client import main as litetui_main
+        try:
+            litetui_main(sys.argv[2:])
+        except (ValueError, OSError) as exc:
+            print(f"LiteTUI control refused: {exc}", file=sys.stderr)
+            sys.exit(2)
+    elif cmd == "bootstrap":
         if len(sys.argv) < 3:
-            print("Usage: liteharness bootstrap <project-path>")
+            print("Usage: liteharness bootstrap <project-path> [--no-git-hooks]")
             sys.exit(1)
-        cmd_bootstrap(sys.argv[2])
+        cmd_bootstrap(sys.argv[2], no_git_hooks="--no-git-hooks" in sys.argv[3:])
     elif cmd == "init":
         cmd_init()
     elif cmd == "install-statusline":
         cmd_install_statusline()
+    elif cmd == "owner-handoff":
+        cmd_owner_handoff(sys.argv[2:])
+    elif cmd == "clerk":
+        from .clerk import main as clerk_main
+        clerk_main(sys.argv[2:])
     elif cmd == "update-scripts":
         cli_filter = None
         if "--cli" in sys.argv:
@@ -4117,10 +6538,16 @@ def main() -> None:
         if len(sys.argv) < 4:
             print(
                 "Usage: liteharness send <to-agent-id> <message> [--from <your-id>] "
-                "[--thread-id <id>] [--force]\n"
+                "[--thread-id <id>] [--type <label>] [--force]\n"
                 "   or: liteharness send <to-agent-id> --body-file <path> [--from <your-id>]\n"
                 "       Use --body-file for anything containing code, backticks or $ -- "
-                "the shell edits an inline body silently and still reports success."
+                "the shell edits an inline body silently and still reports success.\n"
+                "\n"
+                "  --from must name YOUR OWN registered agent id (T0285). Unknown\n"
+                "  senders are REFUSED; register your identity first or correct --from.\n"
+                "  --force explicitly overrides sender and recipient registration checks.\n"
+                "  --direct skips the clerk and goes straight to the recipient.\n"
+                "  An unverifiable registry still permits sending with a NOT VERIFIED warning."
             )
             sys.exit(1)
         # Consume flags by ARGV POSITION, never by string-matching the joined body.
@@ -4141,8 +6568,14 @@ def main() -> None:
         # body containing code, paths or shell metacharacters should be written to a
         # file and passed by path -- there is then no shell between the text and the
         # maildir, so there is nothing to mangle rather than a rule to remember.
-        flags = {"--project": None, "--from": None, "--thread-id": None, "--body-file": None}
-        bool_flags = {"--force": False}
+        flags = {
+            "--project": None,
+            "--from": None,
+            "--thread-id": None,
+            "--body-file": None,
+            "--type": None,
+        }
+        bool_flags = {"--force": False, "--direct": False}
         msg_tokens = []
         rest = sys.argv[3:]
         i = 0
@@ -4184,6 +6617,31 @@ def main() -> None:
                 print(f"Error: cannot read --body-file {body_file!r}: {exc}. Nothing was sent.",
                       file=sys.stderr)
                 sys.exit(1)
+        # A LABEL NOBODY CAN SET IS A FIELD NOBODY CAN USE. Until now `send` had no
+        # --type at all, so inbox.send's default was written for every CLI send and the
+        # `type` field carried no sender intent whatsoever. LiteSuite measured the cost
+        # while trying to build on it: across 105 live messages on 2026-09-06 the field
+        # held only "seat-message" (93), "notification" (11) and "message" (1) -- three
+        # labels, not one of them chosen by a sender (T279-A).
+        #
+        # Validated against a CLOSED SET and REFUSED rather than corrected. A typo like
+        # "REUSLT" stored verbatim would be read as an ordinary message forever -- this
+        # file's recurring defect, a send that reports success on something it quietly
+        # changed. What gets STORED is the canonical spelling, so a consumer can compare
+        # exactly without knowing that five labels are upper-case and the default is not.
+        msg_type = None
+        if flags["--type"] is not None:
+            msg_type = inbox.canonical_msg_type(flags["--type"])
+            if msg_type is None:
+                given = flags["--type"]
+                known = ", ".join(inbox.MESSAGE_TYPES)
+                print(
+                    f"Error: unknown --type {given!r}. NOTHING WAS SENT.\n"
+                    f"  Known types: {known}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
         # Fail closed. A send that reports success on a body it emptied is worse than a
         # send that refuses: the caller believes the message landed and never re-sends.
         if not msg_parts:
@@ -4193,7 +6651,16 @@ def main() -> None:
                 "[--thread-id <id>]"
             )
             sys.exit(1)
-        cmd_send(sys.argv[2], msg_parts, project, from_id, send_thread_id, bool_flags["--force"])
+        cmd_send(
+            sys.argv[2],
+            msg_parts,
+            project,
+            from_id,
+            send_thread_id,
+            bool_flags["--force"],
+            msg_type,
+            direct=bool_flags["--direct"],
+        )
     elif cmd == "list":
         cmd_list()
     elif cmd == "inbox":
@@ -4265,9 +6732,17 @@ def main() -> None:
         reg_project_id = None
         reg_canvas_session = None
         reg_takeover = False
+        reg_strict_identity = False
         reg_session_pid = None
+        reg_thinking_level = None
+        reg_backend = None
+        reg_spawned_by = None
         i = 2
         while i < len(sys.argv):
+            if sys.argv[i] == "--strict-identity":
+                reg_strict_identity = True
+                i += 1
+                continue
             if sys.argv[i] == "--takeover":
                 reg_takeover = True
                 i += 1
@@ -4319,12 +6794,22 @@ def main() -> None:
             elif sys.argv[i] == "--canvas-session" and i + 1 < len(sys.argv):
                 reg_canvas_session = sys.argv[i + 1]
                 i += 2
+            elif sys.argv[i] == "--thinking-level" and i + 1 < len(sys.argv):
+                reg_thinking_level = sys.argv[i + 1]
+                i += 2
+            elif sys.argv[i] == "--backend" and i + 1 < len(sys.argv):
+                reg_backend = sys.argv[i + 1]
+                i += 2
+            elif sys.argv[i] == "--spawned-by" and i + 1 < len(sys.argv):
+                reg_spawned_by = sys.argv[i + 1]
+                i += 2
             else:
                 i += 1
-        if not reg_agent_id:
-            print("Usage: liteharness register --agent-id ID [--cli CLI] [--model MODEL] [--name NAME] [--tier TIER] [--team TEAM] [--takeover] [--session-pid PID] [--pane-id PANE] [--leaf-id LEAF] [--session-id SID] [--thread-id TID] [--workspace-id WID] [--project-id PID] [--canvas-session CSID]")
+        if not reg_agent_id or reg_agent_id.startswith("-"):
+            print("Error: --agent-id requires a non-empty identity that does not look like a flag.", file=sys.stderr)
+            print("Usage: liteharness register --agent-id ID [--cli CLI] [--model MODEL] [--name NAME] [--tier TIER] [--team TEAM] [--takeover] [--session-pid PID] [--pane-id PANE] [--leaf-id LEAF] [--session-id SID] [--thread-id TID] [--workspace-id WID] [--project-id PID] [--canvas-session CSID] [--thinking-level LEVEL] [--backend BACKEND] [--spawned-by AGENT_ID]")
             sys.exit(1)
-        cmd_register(reg_agent_id, reg_cli, reg_model, reg_name, reg_tier, reg_team, reg_pane_id, reg_leaf_id, reg_session_id, reg_thread_id, reg_workspace_id, reg_project_id, canvas_session=reg_canvas_session, takeover=reg_takeover, session_pid=reg_session_pid)
+        cmd_register(reg_agent_id, reg_cli, reg_model, reg_name, reg_tier, reg_team, reg_pane_id, reg_leaf_id, reg_session_id, reg_thread_id, reg_workspace_id, reg_project_id, canvas_session=reg_canvas_session, takeover=reg_takeover, session_pid=reg_session_pid, thinking_level=reg_thinking_level, backend=reg_backend, spawned_by=reg_spawned_by, strict_identity=reg_strict_identity)
     elif cmd == "pty-daemon":
         from . import pty_daemon
         daemon = pty_daemon.PtyDaemon()
@@ -4412,6 +6897,8 @@ def main() -> None:
             probe_only=probe_only,
             verify_paste=verify_paste,
         )
+    elif cmd == "stop-watch":
+        cmd_stop_watch(sys.argv[2:])
     elif cmd == "pty-list":
         cmd_pty_list()
     elif cmd == "pty-kill":
@@ -4502,96 +6989,50 @@ def main() -> None:
         state = "ON" if enabled else "OFF"
         print(f"memory-nudge: {state} (cadence={cadence} — pointer every {cadence} UserPromptSubmit turn(s))")
     elif cmd == "spawn":
-        sp_model = None
-        sp_cwd = None
-        sp_worktree = False
-        sp_perm = None
-        sp_prompt = None
-        sp_name = None
-        sp_new_window = False
-        sp_args = None
-        sp_pty = False
-        sp_exec = None
-        sp_thread_id = None
-        sp_workspace_id = None
-        sp_project_id = None
-        sp_tier = None
-        sp_team = None
-        sp_split = False
-        sp_split_pane = None
-        sp_split_dir = "vertical"
-        sp_cognitive = None
-        i = 2
-        while i < len(sys.argv):
-            if sys.argv[i] == "--model" and i + 1 < len(sys.argv):
-                sp_model = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--cwd" and i + 1 < len(sys.argv):
-                sp_cwd = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--worktree":
-                sp_worktree = True
-                i += 1
-            elif sys.argv[i] == "--permission-mode" and i + 1 < len(sys.argv):
-                sp_perm = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--prompt" and i + 1 < len(sys.argv):
-                sp_prompt = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--name" and i + 1 < len(sys.argv):
-                sp_name = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--new-window":
-                sp_new_window = True
-                i += 1
-            elif sys.argv[i] == "--pty":
-                sp_pty = True
-                i += 1
-            elif sys.argv[i] == "--args" and i + 1 < len(sys.argv):
-                sp_args = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--exec" and i + 1 < len(sys.argv):
-                sp_exec = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--thread-id" and i + 1 < len(sys.argv):
-                sp_thread_id = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--workspace-id" and i + 1 < len(sys.argv):
-                sp_workspace_id = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--project-id" and i + 1 < len(sys.argv):
-                sp_project_id = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--tier" and i + 1 < len(sys.argv):
-                sp_tier = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--team" and i + 1 < len(sys.argv):
-                sp_team = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--split":
-                sp_split = True
-                i += 1
-            elif sys.argv[i] == "--pane" and i + 1 < len(sys.argv):
-                sp_split_pane = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--direction" and i + 1 < len(sys.argv):
-                sp_split_dir = sys.argv[i + 1]
-                i += 2
-            elif sys.argv[i] == "--cognitive" and i + 1 < len(sys.argv):
-                sp_cognitive = sys.argv[i + 1]
-                i += 2
-            else:
-                i += 1
-        cmd_spawn(
-            model=sp_model, cwd=sp_cwd, worktree=sp_worktree,
-            permission_mode=sp_perm, prompt=sp_prompt, name=sp_name,
-            new_window=sp_new_window, additional_args=sp_args,
-            pty_mode=sp_pty, exec_cmd=sp_exec,
-            thread_id=sp_thread_id, workspace_id=sp_workspace_id,
-            project_id=sp_project_id, tier=sp_tier, team=sp_team,
-            split_mode=sp_split, split_pane=sp_split_pane,
-            split_direction=sp_split_dir, cognitive=sp_cognitive,
-        )
+        cmd_spawn(**_parse_spawn_args(sys.argv[2:]))
+    elif cmd == "names":
+        cmd_names(sys.argv[2:])
+    elif cmd == "ask-seat":
+        from .ask_seat import main as ask_seat_main
+        sys.exit(ask_seat_main(sys.argv[2:]))
+    elif cmd == "fleet-check":
+        cmd_fleet_check(sys.argv[2:])
+    elif cmd == "handoffs":
+        from .handoff_audit import cmd_handoffs
+        sys.exit(cmd_handoffs(sys.argv[2:]))
+    elif cmd == "lifecycle":
+        import argparse
+        from .seat_lifecycle import records, log_path, unexplained_since
+        parser = argparse.ArgumentParser(prog="liteharness lifecycle")
+        parser.add_argument("--since", help="ISO timestamp (orchestrator: previous successful tick)")
+        parser.add_argument("--unexplained", action="store_true")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            rows = unexplained_since(records(), args.since) if args.unexplained else records(since=args.since)
+        except (OSError, ValueError) as exc:
+            print(f"Lifecycle check failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"path": str(log_path()), "records": rows, "count": len(rows)}, indent=2))
+    elif cmd == "index":
+        import argparse
+        from . import project_index
+        parser = argparse.ArgumentParser(prog="liteharness index")
+        parser.add_argument("--check", action="store_true", required=True)
+        parser.add_argument("--project", required=True, help="repo root holding AGENT_INDEX.md")
+        args = parser.parse_args(sys.argv[2:])
+        ok, report = project_index.check(args.project)
+        print("\n".join(report))
+        sys.exit(0 if ok else 1)
+    elif cmd == "lore":
+        import argparse
+        from . import lore
+        parser = argparse.ArgumentParser(prog="liteharness lore")
+        parser.add_argument("--check", action="store_true", required=True)
+        parser.add_argument("--file", help="lore file to check (default: the configured lore file)")
+        args = parser.parse_args(sys.argv[2:])
+        ok, report = lore.check(args.file)
+        print("\n".join(report))
+        sys.exit(0 if ok else 1)
     elif cmd == "discover":
         # `int(sys.argv[2])` consumed argv by POSITION, so the documented
         # `discover --all` died with ValueError: invalid literal for int().

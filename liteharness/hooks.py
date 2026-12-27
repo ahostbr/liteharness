@@ -172,12 +172,13 @@ def _create_watcher(path: str):
     return _MtimeWatcher(path)
 
 from . import inbox, config
+from . import roles as _roles
 
 # Throttle: only check inbox every N seconds (default 10)
 CHECK_INTERVAL_SECONDS = 10
 
 # T372 — how current a watcher's heartbeat must be before the turn hook will leave mail
-# to it. The watcher stamps `last_seen` every loop iteration (~5 s), so 60 is twelve
+# to it. The watcher stamps `watcher_last_seen` every loop iteration (~5 s), so 60 is twelve
 # missed beats: long enough that ordinary scheduling jitter never hands delivery back to
 # the hook, short enough that a stopped consumer costs one turn rather than silence.
 # ⚠️ THIS NUMBER IS THE MAXIMUM DELAY A MESSAGE CAN SUFFER when a watcher dies without
@@ -203,7 +204,7 @@ KNOWN_ACTIONS: frozenset[str] = frozenset(
         "check", "register", "register-quiet", "heartbeat", "watch", "watch-auto",
         "deregister", "bridge", "stop-failure", "worktree-create", "worktree-remove",
         "task-created", "cwd-changed", "memory-nudge", "obs", "cleanup",
-        "compact-backup", "compact-log",
+        "compact-backup", "compact-log", "doctrine",
     }
 )
 
@@ -228,7 +229,7 @@ def _read_presence(path) -> dict:
     `existing.get("tier") or "worker"` / `prefer_known(model, existing…)`, so a
     read that fails does not merely lose information — it DEMOTES a live agent to
     tier=worker, model=unknown, and the write that follows makes the demotion
-    permanent. Measured 2026-09-02: Sentinel's own row went orchestrator ->
+    permanent. Measured 2026-09-02: the orchestrator's own row went orchestrator ->
     worker and claude-fable-5-1 -> unknown between 14:05:16Z and 14:06:07Z, with
     the heartbeat then carrying the demoted values (OpenBolt's catch, message
     0c171ad2). Nothing errored and nothing warned.
@@ -274,7 +275,7 @@ def _write_json_atomic(path, payload: dict) -> None:
 
     `Path.write_text` truncates then writes, so two writers racing on one
     presence file can leave a complete document followed by the tail of a longer
-    one. Observed on Sentinel's own file: a `register` and a watcher heartbeat
+    one. Observed on the orchestrator's own file: a `register` and a watcher heartbeat
     landed together and produced `...}session_pid": 342828\\n}`.
 
     That is not a cosmetic corruption. cmd_discover catches JSONDecodeError and
@@ -411,21 +412,19 @@ def _apply_hook_context(hook_input: dict) -> None:
         # FIRST, above CLAUDE_CODE_SESSION_ID, and its own docstring calls it
         # "explicitly set by orchestrator". The hook is not the orchestrator.
         #
-        # Claude Code's payload session_id CHANGES ON EVERY --resume while
-        # CLAUDE_CODE_SESSION_ID stays stable, so writing the payload into the
-        # top slot silently re-identified a live agent on every resume: the
+        # Historical resumes supplied differing payload/environment identities;
+        # writing the payload into the top slot silently re-identified the agent:
         # registration flipped between two ids, `send <id>` alternated rc=0 and
         # rc=1 with nothing else changing, and a dispatch to the losing id was
         # indistinguishable from a task in progress. Measured 2026-08-29 across
-        # four sends in twenty minutes (Sentinel/OpenBolt, LiteSuite fleet).
+        # four sends in twenty minutes (the orchestrator/OpenBolt, LiteSuite fleet).
         #
         #   AN ID MUST BE DERIVED FROM ONE SOURCE. Where the CLI publishes a
         #   stable id of its own, the per-session payload must not outrank it.
         #
-        # Codex and Copilot have no CLI-native stable id, so the payload IS
-        # their only source and this still populates it for them. Only the
-        # Claude Code case defers, and it defers to a value get_agent_id()
-        # already prefers one line further down.
+        # CLIs without this environment identity retain the payload fallback.
+        # T363 also observed both inputs changing together on a real resume;
+        # registration provenance, not this precedence rule, handles that case.
         #
         # ⚠️ T244 — AND THE DEFERRAL ABOVE HAS A PRECONDITION, SO IT IS NOT THE
         # WHOLE FIX. Where CLAUDE_CODE_SESSION_ID does not reach the hook there
@@ -461,6 +460,7 @@ def _apply_hook_context(hook_input: dict) -> None:
         os.environ["LITEHARNESS_HOOK_EVENT"] = str(hook_event)
 
     source = str(hook_input.get("source") or "").strip().lower()
+    os.environ["LITEHARNESS_HOOK_SOURCE"] = source
     env_cli = str(os.environ.get("LITEHARNESS_CLI") or "").strip().lower()
     is_litecode = (
         source == "litecode"
@@ -561,7 +561,7 @@ def _resolve_memory_index_path() -> str:
             pass
     try:
         cwd = os.getcwd()
-        # Claude encodes project paths: C:\Projects\MyApp -> C--Projects-MyApp
+        # Claude encodes project paths: D:\Workspace\MyApp -> D--Workspace-MyApp
         cwd_encoded = cwd.replace(":\\", "--").replace("\\", "-").replace("/", "-")
         return str(Path.home() / ".claude" / "projects" / cwd_encoded / "memory" / "MEMORY.md")
     except OSError:
@@ -599,9 +599,9 @@ def memory_nudge() -> None:
     tier-appropriate durable-knowledge doctrine. Off by default (config
     memory_nudge.enabled).
 
-    It names WHERE knowledge goes — patterns, commit bodies, handoffs — and names
-    no memory file at all (git-as-memory v2 WS1). It still MUST NEVER open or read
-    any memory file: the payload is a fixed template, never injected content.
+    It names WHERE knowledge goes — patterns, commit bodies, handoffs — alongside
+    Claude Code's own memory instructions. It still MUST NEVER open or read any
+    memory file: the payload is a fixed template, never injected content.
     Gated on hook_event_name=='UserPromptSubmit' so only real user turns advance
     the per-agent cadence counter.
     """
@@ -639,14 +639,14 @@ def _resolve_tier() -> str:
     presence file, then "worker". Deliberately not re-derived inline anywhere —
     two copies of one resolution drift apart silently, which is the same defect
     the old nudge docstring was written about."""
-    tier = os.environ.get("LITEHARNESS_TIER")
+    tier = _roles.env_role()
     if tier:
         return tier
     path = config.get_root() / "agents" / f"{config.get_agent_id()}.json"
     try:
-        return json.loads(path.read_text(encoding="utf-8")).get("tier") or "worker"
+        return _roles.row_role(json.loads(path.read_text(encoding="utf-8")))
     except (json.JSONDecodeError, OSError, AttributeError):
-        return "worker"
+        return _roles.DEFAULT_ROLE
 
 
 def _memory_checkin_text(tier: str) -> str:
@@ -671,8 +671,9 @@ def _memory_checkin_text(tier: str) -> str:
     Durable knowledge now goes where it can be found by the tools that already
     index it: patterns, commit bodies, handoffs."""
     common = (
-        "[LITEHARNESS] Durable knowledge this turn? IT GOES IN GIT — there is no "
-        "memory file.\n"
+        "[LITEHARNESS] Durable knowledge this turn? It goes in git.\n"
+        "  Claude Code auto memory stays on; follow Claude Code's memory instructions.\n"
+        "  Never prune, merge, or compact existing memory entries.\n"
         "  task outcome / root cause / reusable pattern -> lst run pattern action=record ...\n"
         "      (born verified:\"unverified\" — that is a SCHEMA Fact, not a modifier you choose)\n"
         "  why this change, what you rejected           -> the COMMIT BODY (with your trailers);\n"
@@ -688,7 +689,7 @@ def _memory_checkin_text(tier: str) -> str:
         "  are the Librarian's output, fed nightly from verified patterns and the daily notes.\n"
         "  RECALL: git log, the arch docs, and the code are the sources of truth."
     )
-    if tier != "orchestrator":
+    if _roles.canonical(tier) != "orchestrator":
         return common
 
     # The archive is this machine's history and ships with nobody. Gate the
@@ -759,14 +760,33 @@ def _a_live_watcher_is_attached(agent_id: str) -> bool:
     pid = row.get("watcher_pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or not _pid_alive(pid):
         return False
-    last_seen = row.get("last_seen")
+    owner = _parse_positive_int(row.get("session_pid"))
+    if not owner or not _pid_alive(owner):
+        return False
+    last_seen = row.get("watcher_last_seen")
     if not isinstance(last_seen, str) or not last_seen:
+        _obs_watcher_freshness_unknown(agent_id)
         return False
     try:
         age = time.time() - datetime.fromisoformat(last_seen).timestamp()
     except ValueError:
         return False
-    return age < WATCHER_FRESH_SECONDS
+    return 0 <= age < WATCHER_FRESH_SECONDS
+
+
+def _obs_watcher_freshness_unknown(agent_id: str) -> None:
+    """Explain migration fallback in metadata, without claiming a new identity."""
+    try:
+        path = config.get_root() / "identity-log.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "at": datetime.now(timezone.utc).isoformat(),
+                "event": "watcher_freshness", "agent_id": agent_id,
+                "reason": "missing-watcher-last-seen", "decision": "hook-delivers",
+            }) + "\n")
+    except OSError:
+        pass
 
 
 def check_inbox() -> None:
@@ -778,21 +798,29 @@ def check_inbox() -> None:
     injects stdout into the agent's context.
     """
     agent_id = config.get_agent_id()
+    # Observe this agent turn even when a watcher owns delivery. This must not
+    # freshen the watcher's clock or create a missing presence record.
+    try:
+        config.merge_presence_fields(config.get_root() / "agents" / f"{agent_id}.json", {
+            "agent_last_seen": datetime.now(timezone.utc).isoformat(),
+        })
+    except OSError:
+        pass
 
-    # T370/T372: printing is not recipient acknowledgement. Leave wake-owned
-    # mail to its attached consumer instead of archiving it from a turn hook.
-    from liteharness.cli_scripts.codex.liteharness_watcher_supervisor import desktop_owner_active
-    if _is_codex_hook_runtime() and desktop_owner_active(config.get_root(), agent_id):
-        return
-
-    # T372 — the same principle, for the runtime the branch above cannot reach. That guard
-    # needs BOTH conjuncts, so every Claude Code seat kept the defect while this file read
-    # as fixed: the hook printed and archived to done/ in one unconditional step, and a
-    # swallowed stdout filed a message as delivered that nobody saw (gate report 9aec3daa,
-    # 2026-09-05, taken during an 18 s watcher pause and recovered by hand from done/).
+    # T130: use the same verified clock rule for every runtime. A native
+    # watcher's OS lock alone cannot prove freshness during schema migration.
+    # T372 prevents a hook racing the watcher to archive its mail. T130 requires
+    # watcher freshness from the watcher's own clock, not an agent turn.
     # Deferral is SILENT: the watcher renders it, and a second copy in the turn — or a note
     # about having skipped one — is bookkeeping in someone's context.
-    if _a_live_watcher_is_attached(agent_id):
+    # Opt-in native Claude mod owns delivery only while its proven process
+    # lease is fresh. Stale/dead/invalid owners fall back to these legacy hooks.
+    from .mod_inbox import native_owner_active, native_recovery_pending
+    if native_owner_active(agent_id):
+        return
+    # A live legacy watcher reads only new/. After native failure, its fresh
+    # heartbeat must not strand native-owned cur receipts forever.
+    if _a_live_watcher_is_attached(agent_id) and not native_recovery_pending(agent_id):
         return
 
     if not _should_check():
@@ -844,7 +872,7 @@ def check_inbox() -> None:
         sender = msg.get("from", "unknown")
         priority = msg.get("priority", "normal")
         msg_type = msg.get("type", "notification")
-        body = msg.get("body", "")
+        body = inbox.message_body(msg)
         thread = msg.get("thread_id")
         msg_id = msg.get("id", "")
         project = msg.get("project")
@@ -1176,11 +1204,9 @@ def _purge_stale_agents() -> int:
             # so a surviving watcher keeps a corpse looking fresh.
             session_pid = data.get("session_pid")
             if session_pid and not _pid_alive(session_pid):
-                try:
-                    f.unlink()
+                from .seat_lifecycle import preserve_before_delete
+                if preserve_before_delete(f, data, "stale-agent-sweep:owner-process-gone"):
                     removed += 1
-                except OSError:
-                    pass
                 continue
 
             # 🔴 A LIVE PROCESS IS NOT STALE, WHATEVER THE CLOCK SAYS (T350).
@@ -1198,21 +1224,23 @@ def _purge_stale_agents() -> int:
             # Fast-path: agent recapped and has been idle > RECAP_STALE_SECONDS
             recap_at = data.get("recap_at")
             if recap_at and idle_seconds > RECAP_STALE_SECONDS:
-                f.unlink()
-                removed += 1
+                from .seat_lifecycle import preserve_before_delete
+                if preserve_before_delete(f, data, "stale-agent-sweep:recap-idle-owner-unknown"):
+                    removed += 1
                 continue
 
             # Normal path: agent idle > STALE_AGENT_SECONDS
             if idle_seconds > STALE_AGENT_SECONDS:
-                f.unlink()
-                removed += 1
+                from .seat_lifecycle import preserve_before_delete
+                if preserve_before_delete(f, data, "stale-agent-sweep:idle-owner-unknown"):
+                    removed += 1
         except (json.JSONDecodeError, OSError, ValueError):
             continue
     return removed
 
 
 def _authoritative_owner_of_pid(session_pid: int | None, exclude_id: str) -> str | None:
-    """The live record that already owns `session_pid` under an authoritative id.
+    """The explicit Claude takeover that already owns `session_pid`.
 
     Latest `registered_at` wins, the same string compare the roster and
     `_superseded_by_later_registration` use — three places deciding "who owns
@@ -1234,6 +1262,10 @@ def _authoritative_owner_of_pid(session_pid: int | None, exclude_id: str) -> str
         except (json.JSONDecodeError, OSError):
             continue
         if data.get("exited_at"):
+            continue
+        # A UUID is not proof of an intentional takeover. Ordinary startup
+        # records must not capture a later resume on the same CLI process.
+        if data.get("registration_source") != "takeover" or data.get("cli") != "claude-code":
             continue
         if _parse_positive_int(data.get("session_pid")) != session_pid:
             continue
@@ -1268,6 +1300,7 @@ def _obs_identity(resolved: str, adopted_from: str | None, session_pid: int | No
                         "payload_session_id": os.environ.get("LITEHARNESS_PAYLOAD_SESSION_ID"),
                         "session_pid": session_pid,
                         "hook_pid": os.getpid(),
+                        "hook_source": os.environ.get("LITEHARNESS_HOOK_SOURCE"),
                     }
                 )
                 + "\n"
@@ -1276,7 +1309,8 @@ def _obs_identity(resolved: str, adopted_from: str | None, session_pid: int | No
         pass
 
 
-def _record_belongs_to_process(agent_id: str, session_pid: int | None) -> bool:
+def _record_belongs_to_process(agent_id: str, session_pid: int | None, *,
+                               root: Path | None = None) -> bool:
     """True when `agent_id`'s record was written while `session_pid` was running.
 
     Guards adoption against pid reuse across a reboot. Returns True when it
@@ -1286,7 +1320,7 @@ def _record_belongs_to_process(agent_id: str, session_pid: int | None) -> bool:
     """
     if not session_pid:
         return False
-    path = config.get_root() / "agents" / f"{agent_id}.json"
+    path = (config.get_root() if root is None else root) / "agents" / f"{agent_id}.json"
     try:
         stamp = str(json.loads(path.read_text(encoding="utf-8")).get("registered_at") or "")
         registered = datetime.fromisoformat(stamp)
@@ -1300,69 +1334,423 @@ def _record_belongs_to_process(agent_id: str, session_pid: int | None) -> bool:
         started = datetime.fromtimestamp(psutil.Process(session_pid).create_time(), timezone.utc)
     except Exception:
         return True
-    return registered >= started
+    # A registration made just after process creation can read slightly EARLIER:
+    # Python's Windows wall clock can tick at 15.625 ms, while psutil reads the
+    # OS process creation time. That sub-tick inversion is not proof of PID
+    # reuse. Allow 20 ms (one tick plus rounding), not an unbounded live-PID pass.
+    return (started - registered).total_seconds() <= 0.020
+
+
+_IDENTITY_DECISION: dict = {}
+
+
+def _explicit_identity_override() -> bool:
+    return bool(
+        (os.environ.get("LITEHARNESS_AGENT_ID")
+         and os.environ.get("LITEHARNESS_AGENT_ID_FROM_PAYLOAD") != "1")
+        or os.environ.get("LITESUITE_AGENT_ID")
+    )
+
+
+def _identity_input_source() -> str:
+    if _explicit_identity_override():
+        return "explicit override"
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return "CLI environment"
+    if os.environ.get("LITEHARNESS_PAYLOAD_SESSION_ID"):
+        return "session payload"
+    return "configured identity"
+
+
+def _resume_startup_predecessors(agent_id: str, session_pid: int | None) -> list[str]:
+    """Identify known ordinary starts of this live process; never guess."""
+    if (
+        not session_pid
+        or config.get_cli() != "claude-code"
+        or _explicit_identity_override()
+        or os.environ.get("LITEHARNESS_HOOK_EVENT") != "SessionStart"
+        or os.environ.get("LITEHARNESS_HOOK_SOURCE") != "resume"
+        or os.environ.get("CLAUDE_CODE_SESSION_ID") != agent_id
+        or os.environ.get("LITEHARNESS_PAYLOAD_SESSION_ID") != agent_id
+    ):
+        return []
+    predecessors = []
+    for path in (config.get_root() / "agents").glob("*.json"):
+        if path.stem == agent_id:
+            continue
+        data = _read_presence(path)
+        if (
+            data.get("registration_source") == "startup"
+            and data.get("cli") == "claude-code"
+            and not data.get("exited_at")
+            and _parse_positive_int(data.get("session_pid")) == session_pid
+            and _record_belongs_to_process(path.stem, session_pid)
+        ):
+            predecessors.append(path.stem)
+    return predecessors
+
+
+def _live_claude_owners_of_pid(session_pid: int | None, exclude_id: str) -> list[str]:
+    """Every live claude-code registration on `session_pid`, newest last.
+
+    🔴 T601. DELIBERATELY WEAKER THAN `_authoritative_owner_of_pid`, and only
+    ever consulted when the environment names an id with NO presence file at
+    all. That function requires `registration_source == "takeover"` because its
+    other caller, `_adopt_pid_owner`, is choosing an IDENTITY: letting an
+    ordinary record capture a later session on the same pid is precisely the
+    T363 defect, and a wrong adoption renames a live seat.
+
+        THE TWO CALLERS ASK DIFFERENT QUESTIONS. Choosing a MAILBOX may follow a
+        weaker signal than choosing a NAME, because the alternative here is an
+        id no presence file describes and no sender can see — there is no
+        competing claim to respect, and arming on it is guaranteed useless.
+
+    A record retired by a later registration on the same pid is not an owner
+    (`_superseded_by_later_registration`, the single implementation of that
+    rule), and neither is one that has exited or belongs to another CLI —
+    Codex Desktop tasks share a backend pid (T441), so "one live record on this
+    pid" must stay Claude-only or a Claude watcher adopts a Codex seat.
+    """
+    from . import cli as _cli  # local import: cli imports hooks (see cli.py:145)
+
+    if not session_pid:
+        return []
+    try:
+        entries = list((config.get_root() / "agents").glob("*.json"))
+    except OSError:
+        return []
+    owners: list[tuple[str, str]] = []
+    for entry in entries:
+        if entry.stem == exclude_id or not _is_authoritative_agent_id(entry.stem):
+            continue
+        data = _read_presence(entry)
+        if not data or data.get("exited_at") or data.get("cli") != "claude-code":
+            continue
+        if _parse_positive_int(data.get("session_pid")) != session_pid:
+            continue
+        if _cli._superseded_by_later_registration(entry.stem, data):
+            continue
+        owners.append((str(data.get("registered_at") or ""), entry.stem))
+    owners.sort()
+    return [ident for _stamp, ident in owners]
+
+
+def _watch_identity_after_supersede(auto_id: str) -> tuple[str | None, str]:
+    """Follow a RETIRED id to the registration that replaced it, or refuse.
+
+    🔴 T418. `watch-auto` and `config.get_agent_id()` already share their env
+    chain — same variables, same order. What register has and this does not is
+    the PID-AWARE step: `_adopt_pid_owner` writes its answer into `os.environ`,
+    which is process-local, and the watcher is a SEPARATE PROCESS launched with
+    whatever environment the session had at the time.
+
+    MEASURED on this machine 2026-09-06, one pid (30216), two SessionStart hooks
+    six seconds apart: startup resolved f755a243, resume resolved 11679396. The
+    register side retired the startup record exactly as T363 requires; the
+    watcher, holding the pre-resume environment, armed on the retired id and
+    printed a healthy line while every other seat addressed the live one.
+        A WATCHER ON THE WRONG ID IS INDISTINGUISHABLE FROM A HEALTHY ONE, and
+        the failure is silent at BOTH ends — the sender's `send` succeeds and the
+        recipient never wakes.
+
+    ⬜ IT ASKS THE SAME QUESTION THE ROSTER ASKS, deliberately.
+    `_superseded_by_later_registration` is the single implementation of "a later
+    registration owns this pid", and its own docstring records what happened when
+    that rule had two: `discover` and `register --takeover` disagreed about the
+    same record (T141-P). This is not a fourth opinion.
+
+    Returns `(id_to_watch, message)`. `id_to_watch is None` means REFUSE — never
+    guess, because guessing wrong drains another agent's inbox.
+    """
+    from . import cli as _cli  # local import: cli imports hooks (see cli.py:145)
+
+    session_pid_now = _resolve_session_pid()
+    data = _read_presence(config.get_root() / "agents" / f"{auto_id}.json")
+    # No record is not evidence of anything. A watcher may legitimately start
+    # before its own registration lands, and refusing here would invent a new
+    # failure mode for every first-run seat rather than guard an existing one.
+    #
+    # 🔴 T462. But it is not evidence of NOTHING either, and this is the case
+    # T418 left open. On 2026-09-07 an orchestrator's watcher armed on the new
+    # Claude session uuid while its register path resolved the seat's real id
+    # from a DIFFERENT process environment, and mail sat unread for six minutes.
+    # The env chains are identical (config.get_agent_id() vs SESSION_ENV_VARS,
+    # same variables, same order) — what differs is WHICH PROCESS'S environment
+    # each one reads. The watcher is launched from a shell snapshot taken at
+    # session start; a resume or an explicit takeover rewrites the register
+    # side's environment afterwards, and nothing propagates back.
+    #     TWO RESOLVERS SHARING A RULE STILL DISAGREE WHEN THEY READ DIFFERENT
+    #     ENVIRONMENTS — the shared chain was never the guarantee it looked like.
+    # So ask the register path's OWN question before arming on a name no sender
+    # uses: who holds the explicit takeover on this pid? Same function, so this
+    # is not a fourth opinion about pid ownership.
+    if not data:
+        owner = _authoritative_owner_of_pid(session_pid_now, auto_id)
+        if owner and owner != auto_id:
+            return owner, (
+                f"[LITEHARNESS] watch-auto: the environment named {auto_id}, which is not "
+                f"registered. The explicit takeover on pid {session_pid_now} is {owner} — "
+                f"watching {owner} instead.\n"
+                f"  env said {auto_id} / registry says {owner}. A watcher launched from a "
+                "session-start shell snapshot cannot see a later takeover's environment, and "
+                "arming on the unregistered id leaves this seat deaf while looking healthy."
+            )
+        # 🔴 T601. The 2026-09-13 reboot: the pid's live owner had registered
+        # through a RESUME, so `registration_source` was "resume" and the
+        # takeover-only question above answered None. One claude.exe (32844),
+        # one live seat (1ccbc1d5, source "resume"), and a watcher arming on the
+        # new session uuid 55c2b769 — for which no presence file existed. It
+        # printed the ordinary healthy line, because the guard had nothing to
+        # say, and the seat was deaf until it was noticed by hand.
+        owners = _live_claude_owners_of_pid(session_pid_now, auto_id)
+        if len(owners) == 1:
+            return owners[0], (
+                f"[LITEHARNESS] watch-auto: the environment named {auto_id}, which is not "
+                f"registered. The one live Claude seat on pid {session_pid_now} is "
+                f"{owners[0]} — watching {owners[0]} instead.\n"
+                f"  env said {auto_id} / registry says {owners[0]}. A watcher launched from "
+                "a session-start shell snapshot keeps the id the session had before a "
+                "resume rewrote it; arming on it leaves this seat deaf while looking healthy."
+            )
+        if len(owners) > 1:
+            # Never guess: draining another seat's inbox is the same failure
+            # pointing the other way, and it takes that seat down with it.
+            return None, (
+                f"[LITEHARNESS] watch-auto REFUSED: the environment named {auto_id}, which is "
+                f"not registered, and pid {session_pid_now} carries {len(owners)} live Claude "
+                f"registrations — {owners}. Refusing to guess.\n"
+                "  Start it explicitly instead:\n"
+                "  python -m liteharness.hooks watch --agent-id <YOUR-AGENT-ID>"
+            )
+        return auto_id, ""
+    if not _cli._superseded_by_later_registration(auto_id, data):
+        return auto_id, ""
+
+    session_pid = _parse_positive_int(data.get("session_pid"))
+    successors = []
+    for entry in (config.get_root() / "agents").glob("*.json"):
+        if entry.stem == auto_id:
+            continue
+        other = _read_presence(entry)
+        if (
+            not other
+            or other.get("exited_at")
+            or _parse_positive_int(other.get("session_pid")) != session_pid
+            or _cli._superseded_by_later_registration(entry.stem, other)
+        ):
+            continue
+        successors.append(entry.stem)
+
+    if len(successors) == 1:
+        return successors[0], (
+            f"[LITEHARNESS] watch-auto: the environment named {auto_id}, which a later "
+            f"registration on pid {session_pid} has RETIRED. Watching {successors[0]} "
+            "instead — the id this process is actually registered as.\n"
+            "  (A resume rewrites the session id; a watcher launched before it keeps the "
+            "old one. Watching the retired id would leave this seat deaf while looking "
+            "healthy.)"
+        )
+    return None, (
+        f"[LITEHARNESS] watch-auto REFUSED: the environment named {auto_id}, which a later "
+        f"registration on pid {session_pid} has retired, and {len(successors)} live "
+        f"successors were found — {successors or 'none'}. Refusing to guess: watching the "
+        "wrong id delivers another agent's messages here and leaves that agent deaf.\n"
+        "  Start it explicitly instead:\n"
+        "  python -m liteharness.hooks watch --agent-id <YOUR-AGENT-ID>"
+    )
+
+
+def _current_session_is_newer(
+    current_id: str, takeover_id: str, session_pid: int | None
+) -> bool:
+    """True when current_id has a live presence on session_pid newer than takeover_id's.
+
+    T512: after /clear the predecessor's takeover record survives while the
+    successor registers under its own id. The PostCompact hook then finds the
+    stale record and would resurrect the dead id. This guard keeps the newer
+    live session by comparing registered_at timestamps.
+    """
+    agents_dir = config.get_root() / "agents"
+    current_path = agents_dir / f"{current_id}.json"
+    takeover_path = agents_dir / f"{takeover_id}.json"
+    try:
+        current_data = json.loads(current_path.read_text(encoding="utf-8"))
+        takeover_data = json.loads(takeover_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, FileNotFoundError):
+        return False
+    if current_data.get("exited_at"):
+        return False
+    if _parse_positive_int(current_data.get("session_pid")) != session_pid:
+        return False
+    current_stamp = str(current_data.get("registered_at") or "")
+    takeover_stamp = str(takeover_data.get("registered_at") or "")
+    return current_stamp > takeover_stamp
 
 
 def _adopt_pid_owner(agent_id: str) -> str:
-    """T244 — a resume must not out-register the name a takeover claimed.
+    """Protect explicit takeovers, not whichever startup UUID registered first.
 
-    🔴 THE HOOK IS NOT ENTITLED TO A SECOND IDENTITY FOR ONE SEAT. On a
-    `--resume` the payload `session_id` is a fresh one, so a second record lands
-    on the SAME `session_pid` as the record a `register --takeover` just claimed.
-    `_superseded_by_later_registration` compares nothing but `registered_at`, so
-    the newcomer wins for being newer and the taken-over name vanishes from
-    `discover`.
-        SUPERSESSION BY TIMESTAMP ALONE CANNOT TELL A SUCCESSOR FROM AN IMPOSTOR.
-
-    ⚠️ THE TRIGGER IS THE PID CLASH, NOT WHERE OUR ID CAME FROM. My first version
-    fired only when the id was a payload DEFAULT, on the theory that a present
-    `CLAUDE_CODE_SESSION_ID` makes `_apply_hook_context` defer and the clash
-    impossible. Sentinel refuted that from his own seat, measured: at 16:2x on
-    2026-09-03 his hook registered `99dd8b40` on pid 23100 while his shell's
-    `CLAUDE_CODE_SESSION_ID` read — and still reads — `bfc5e812`. Whether the var
-    was absent from the hook subprocess or Claude Code had already rewritten it
-    for the resumed session, the OUTCOME is the same and it is the outcome this
-    guards. So the condition is exactly the collision: a live, non-exited,
-    authoritative record owns our `session_pid` under a DIFFERENT id.
-        A GUARD KEYED TO THE CAUSE YOU GUESSED MISSES THE CAUSE YOU DID NOT.
-    Both values are logged on every register (`_obs_identity`) so the next reader
-    does not have to re-derive which of the two it was.
-
-    ⬜ ADOPTION RATHER THAN REFUSAL, and the alternatives are worse than the bug:
-    registering beside it loses the name, and registering without claiming the
-    pid makes the record read as an orphaned watcher — `_agent_record_live`
-    requires a live `session_pid` — so the seat would be unreachable instead of
-    misnamed. Adopting keeps one seat on one record and lets the identity block
-    print the id the agent must actually pass to `--agent-id` and `--from`.
-
-    ⚠️ IT CANNOT HIJACK A GENUINELY NEW SEAT, and that is a property of the key
-    rather than a promise: `_resolve_session_pid` walks to the nearest owning CLI
-    ancestor, which is the seat's OWN process, so two live sessions in one
-    terminal never share a `session_pid`. Codex and Copilot are untouched for the
-    same reason — their payload is their only id source, and adoption needs a
-    DIFFERENT authoritative record already holding the same live pid, which for
-    them does not exist. Both cases are armed rather than argued.
+    T363 replay: startup payload AND env said A; eleven seconds later resume
+    payload AND env said B. The old guard adopted A solely because it already
+    held the PID. Provenance distinguishes that start from T244's takeover.
     """
+    global _IDENTITY_DECISION
     session_pid = _resolve_session_pid()
-    owner = _authoritative_owner_of_pid(session_pid, agent_id)
-    if not owner:
-        _obs_identity(agent_id, adopted_from=None, session_pid=session_pid)
-        return agent_id
-    # ⬜ PID REUSE IS THE ONE WAY THIS COULD STEAL AN IDENTITY: after a reboot a
-    # new claude.exe can inherit a dead session's pid, and the dead record would
-    # then look like this seat's own earlier registration. A record written
-    # BEFORE the owning process started cannot belong to it. Best-effort —
-    # psutil is optional in this tree, and where it is missing the collision
-    # itself is still the better evidence.
-    if not _record_belongs_to_process(owner, session_pid):
-        _obs_identity(agent_id, adopted_from=None, session_pid=session_pid)
-        return agent_id
-    # Downstream readers resolve the id again (the watcher command, the check
-    # path); leaving the env pointing at the payload would re-split the identity
-    # one call later.
-    os.environ["LITEHARNESS_AGENT_ID"] = owner
-    _obs_identity(owner, adopted_from=agent_id, session_pid=session_pid)
-    return owner
+    _IDENTITY_DECISION = {"source": _identity_input_source(), "replaced": []}
+    # 🔴 T441. "unknown" IS NOT "NOT CLAUDE", and reading it that way turned this
+    # protection OFF exactly when it was needed. The gate here used to be
+    # `config.get_cli() == "claude-code"`; `get_cli()` (config.py:257-274) is
+    # purely environmental, so a hook that runs with a bare environment — which
+    # PostCompact does — gets "unknown" and the owner lookup was SKIPPED. The
+    # retired id the environment still carried was then written back as a fresh
+    # presence file: two records for one seat, `discover` showing a ghost row and
+    # hiding the live seat behind "superseded on the same PID", and a `send` to
+    # the ghost accepted by a maildir with no consumer.
+    #     A GUARD KEYED ON DETECTION FAILS OPEN WHEN DETECTION IS BLIND.
+    # MEASURED 2026-09-07: with every CLI variable stripped, `get_cli()` returns
+    # "unknown" and the old condition evaluated False.
+    # ⬜ THE CODEX REASON THE GATE EXISTED IS KEPT. Codex Desktop tasks share a
+    # backend PID, so a Codex session must never be adopted into a Claude seat —
+    # but a Codex session sets CODEX_SESSION_ID and therefore detects as
+    # "codex-cli", never as "unknown". A KNOWN non-Claude CLI is still excluded;
+    # only the blind case now reaches the lookup, which does its own per-record
+    # check (a record whose `cli` is not claude-code is skipped there).
+    current_cli = config.get_cli()
+    owner = (
+        _authoritative_owner_of_pid(session_pid, agent_id)
+        if current_cli in ("claude-code", "unknown")
+        else None
+    )
+    if owner and _record_belongs_to_process(owner, session_pid):
+        # T512: a stale takeover record must not replace a NEWER live session on
+        # the same pid. After /clear the predecessor's takeover record survives
+        # while the successor registers under its own id; the PostCompact hook
+        # then finds the old record and resurrects the dead id, orphaning the
+        # live watcher and maildir. Guard: if agent_id already has a presence
+        # file on this pid that's newer than the owner's record, skip adoption.
+        if not _current_session_is_newer(agent_id, owner, session_pid):
+            os.environ["LITEHARNESS_AGENT_ID"] = owner
+            _IDENTITY_DECISION["source"] = f"protected explicit takeover {owner}"
+            _obs_identity(owner, adopted_from=agent_id, session_pid=session_pid)
+            return owner
+        _IDENTITY_DECISION["source"] = f"stale takeover {owner} — kept {agent_id}"
+    _IDENTITY_DECISION["replaced"] = _resume_startup_predecessors(agent_id, session_pid)
+    _obs_identity(agent_id, adopted_from=None, session_pid=session_pid)
+    return agent_id
+
+
+def _first_to_print(key: str, window: float = 20.0) -> bool:
+    """True for exactly one of the concurrent SessionStart hooks that share this event.
+
+    Both SessionStart entries (settings.json and the plugin's hooks.json) run
+    `register` at the same moment, so a marker written AFTER printing (the
+    `.cog_printed` guard) loses the race: each hook printed the whole 68 KB block
+    on 2026-10-17. Markers are numbered generations, `<key>.<n>`: the newest one,
+    if younger than `window` seconds, means a sibling already printed; otherwise
+    the event is new and the one hook that creates `<key>.<n+1>` exclusively wins.
+    Nothing is renamed or deleted while contending, so no third contender can
+    undo a rival's claim (unlink-then-create and rename-then-create both let two
+    hooks through: 257/300 threaded trials for the first, per the critic).
+    """
+    folder = config.get_root() / ".printed_once"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        gens = sorted(int(n[len(key) + 1:]) for n in os.listdir(folder)
+                      if n.startswith(key + ".") and n[len(key) + 1:].isdigit())
+        if gens:
+            try:
+                if time.time() - (folder / f"{key}.{gens[-1]}").stat().st_mtime < window:
+                    return False
+            except FileNotFoundError:
+                return False  # a newer winner already retired it
+        os.close(os.open(folder / f"{key}.{gens[-1] + 1 if gens else 0}", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return False  # a rival claimed this generation first
+    except OSError:
+        return True  # when the guard itself fails, show the lore rather than lose it
+    for g in gens:
+        (folder / f"{key}.{g}").unlink(missing_ok=True)
+    return True
+
+
+def _print_lore(agent_id: str) -> None:
+    """The lore file, once per SessionStart event. Never kills SessionStart."""
+    try:
+        from . import lore as _lore
+        text = _lore.lore_block()
+        if text and _first_to_print(f"lore.{agent_id}.{os.environ.get('LITEHARNESS_HOOK_SOURCE') or 'startup'}"):
+            print(text)
+    except Exception as _lore_exc:  # noqa: BLE001
+        print(f"[LITEHARNESS] lore unavailable ({_lore_exc!r})")
+
+
+def _archived_role(agent_id: str) -> str | None:
+    """The role this SAME id held when its session last ended, from the row `deregister` archived
+    (`seat_lifecycle.preserve_before_delete` -> retired-agents/<id>.json). None: no archive of it."""
+    own = _read_presence(config.get_root() / "retired-agents" / f"{agent_id}.json")
+    return _roles.row_role(own, "") if own.get("agent_id") == agent_id else None
+
+
+def _process_role(agent_id: str) -> str:
+    """The role of the seat this live Claude process was until now, for a NEW id in it (a /clear
+    gives the same terminal a new session id). "" when unknown.
+
+    The row that process registered last, live or archived, matched by pid AND process start time:
+    a pid alone can be a reused one. Only a session hook may ask this. `liteharness register` can
+    name ANY id from inside a seat, and must not hand that id the caller's role.
+    """
+    retired = config.get_root() / "retired-agents"
+    session_pid = _resolve_session_pid()
+    if not session_pid or config.get_cli() != "claude-code":
+        return ""
+    try:
+        import psutil
+
+        started_ms = psutil.Process(session_pid).create_time() * 1000
+    except Exception:  # noqa: BLE001 - no process identity means no inheritance, never a guess
+        return ""
+    best = ("", "")
+    for folder in (config.get_root() / "agents", retired):
+        try:
+            # A file last written before this process existed cannot describe it: skip those unread.
+            entries = [e for e in os.scandir(folder) if e.name.endswith(".json") and e.name[:-5] != agent_id
+                       and e.stat().st_mtime >= started_ms / 1000 - 5]
+        except OSError:
+            continue
+        for entry in entries:
+            row = _read_presence(entry.path)
+            try:
+                same_process = abs(float(row.get("session_process_started_at")) - started_ms) <= 1.0
+            except (TypeError, ValueError):
+                continue
+            if (same_process and row.get("cli") == "claude-code"
+                    and _parse_positive_int(row.get("session_pid")) == session_pid):
+                stamp = str(row.get("registered_at") or "")
+                if stamp > best[0]:
+                    best = (stamp, _roles.row_role(row, ""))
+    return best[1]
+
+
+def _registration_role(agent_id: str, existing: dict) -> str:
+    """The role a registration writes: the environment, else the live row, else what the seat was.
+
+    🔴 A RESUMED ORCHESTRATOR CAME BACK AS A BUILDER (measured 2026-11-12). `deregister` deletes
+    the row when a session ends, so the next SessionStart for the same id found no row and wrote
+    the default role. The NAME survived that (it has its own store, `names/`); the role had none
+    that registration read, though the archive beside it held the answer. Everything keyed on the
+    orchestrator role (the clerk's routing, the pane kept clear for the orchestrator, the
+    registration announcements) then found nobody.
+
+        A ROW IS REBUILT FROM NOTHING AT EVERY RESUME. Whatever must outlive a session has to be
+        read back from somewhere that outlives the row.
+    """
+    role = _roles.env_role()
+    if role:
+        return role
+    if existing:
+        return _roles.row_role(existing)
+    archived = _archived_role(agent_id)
+    return (_process_role(agent_id) if archived is None else archived) or _roles.DEFAULT_ROLE
 
 
 def register_presence() -> None:
@@ -1383,11 +1771,16 @@ def register_presence() -> None:
     # it prints) can carry the agent's resolved tier. SessionStart can fire
     # multiple times (resume, compaction) — never downgrade known values.
     existing: dict = _read_presence(path)
-    tier = os.environ.get("LITEHARNESS_TIER") or existing.get("tier") or "worker"
+    tier = _registration_role(agent_id, existing)
     # Who spawned this agent, so it can report in to its LEADER rather than guessing
     # the orchestrator. Same never-downgrade rule as tier: a re-register (resume,
     # compaction) must not erase a known parent by arriving with an empty env.
     spawned_by = os.environ.get("LITEHARNESS_SPAWNED_BY") or existing.get("spawned_by") or ""
+    # T918 (the user: "A <=2 KB tier card + pointer", "Once per event, not 4x"): after a
+    # compaction the seat is re-taught with a small tier card, not the full doctrine.
+    # SessionStart(source=compact) is the only compaction hook whose output is
+    # injected (0 of 160 register attachments came from Pre/PostCompact).
+    compacting = os.environ.get("LITEHARNESS_HOOK_SOURCE", "") == "compact"
 
     # Output identity block — this is what teaches the agent about LiteHarness.
     # If identity is fallback/unknown, do not emit a watcher command that can
@@ -1418,8 +1811,16 @@ def register_presence() -> None:
     # watch_step telling the same agent its id did NOT come from a real session.
     # A block that contradicts itself teaches the agent to trust none of it.
     if has_authoritative_id:
-        id_line = ("That id is authoritative (session payload): pass it verbatim to --agent-id and --from,\n"
-                   "  never re-derive it from the filesystem.")
+        reason = _IDENTITY_DECISION.get("source", "configured identity")
+        replaced = _IDENTITY_DECISION.get("replaced", [])
+        replacement_note = (
+            "; resume supersedes this process's startup record " + ", ".join(replaced)
+            if replaced else ""
+        )
+        id_line = (
+            f"Resolved {agent_id} from {reason}{replacement_note}.\n"
+            "  Pass this resolved id verbatim to --agent-id and --from."
+        )
     else:
         id_line = ("That id is a LOCAL FALLBACK, not a real session id — re-register (below) before you\n"
                    "  use it for --agent-id or --from, or your messages will land under the wrong agent.")
@@ -1449,7 +1850,7 @@ def register_presence() -> None:
     # delete: deletion doubles as the delivery receipt and keeps resume/compact
     # fires from re-delivering a stale brief.
     _brief_path_str = os.environ.get("LITEHARNESS_SPAWN_BRIEF", "").strip()
-    if _brief_path_str:
+    if _brief_path_str and not compacting:
         _brief_file = Path(_brief_path_str)
         if _brief_file.exists():
             try:
@@ -1465,7 +1866,17 @@ def register_presence() -> None:
             except OSError:
                 pass
 
-    # Cognitive architecture — mechanical injection (RULING, Ryan 2026-08-07:
+    # Project index (T0237 WS2): the repo's committed AGENT_INDEX.md, right under
+    # the task so it lands above the ~2KB preview fold. Never kills SessionStart.
+    try:
+        from . import project_index as _project_index
+        _index_text = _project_index.brief_block(os.getcwd(), compacting=compacting)
+        if _index_text:
+            print(_index_text)
+    except Exception as _idx_exc:  # noqa: BLE001
+        print(f"[LITEHARNESS] project index unavailable ({_idx_exc!r})")
+
+    # Cognitive architecture — mechanical injection (RULING, the user 2026-08-07:
     # polymaths were not being instructed to read their prompts; discipline-
     # based delivery fails silently). Set by `liteharness spawn` when --name or
     # --cognitive matches the cognitive-architectures library. METHOD ONLY:
@@ -1474,32 +1885,65 @@ def register_presence() -> None:
     # grant on 2026-08-07, so the injection voids it explicitly rather than
     # trusting each agent to notice.
     _cog_path_str = os.environ.get("LITEHARNESS_COGNITIVE_FILE", "").strip()
-    # Both SessionStart hook entries invoke this function, so without a guard
-    # the architecture prints TWICE (~30KB each; observed by the Feynman proof
-    # spawn 2026-08-08). Two separate processes can't share memory — dedupe via
-    # a per-session marker file: first invocation prints and stamps, second skips.
+    # The stable seat marker survives recovery; it is not proof that a NEW
+    # native process received its method. Deduplicate only the same verified
+    # owning process/birth + native session + canonical method body.
     _cog_marker = config.get_root() / ".cog_printed" / f"{agent_id}"
-    if _cog_path_str and _cog_marker.exists():
-        _cog_path_str = ""
-    if _cog_path_str:
+    if _cog_path_str and not compacting:
         _cog_file = Path(_cog_path_str)
         if _cog_file.exists():
             try:
                 _cog_text = _cog_file.read_text(encoding="utf-8")
-                print(
-                    f"## Cognitive Architecture — {_cog_file.stem} (METHOD, not tier)\n"
-                    f"Adopt the reasoning architecture below as your ACTUAL reasoning\n"
-                    f"constraints for this whole session. VOID CLAUSE: any tier scaffolding,\n"
-                    f"tool-access grant, kanban/git/commit mandate, or operational preamble\n"
-                    f"inside this file is VOID — your tier, tools and duties come ONLY from\n"
-                    f"your Tier Preamble below. You are {_cog_file.stem} BY METHOD.\n\n"
-                    f"{_cog_text}\n"
-                )
+                _cog_event = None
                 try:
-                    _cog_marker.parent.mkdir(parents=True, exist_ok=True)
-                    _cog_marker.write_text("printed", encoding="utf-8")
-                except OSError:
+                    import psutil
+                    import hashlib
+                    _cog_pid = _resolve_session_pid(existing)
+                    if _cog_pid:
+                        _cog_event = json.dumps({
+                            'version': 2, 'pid': _cog_pid,
+                            'birth': psutil.Process(_cog_pid).create_time(),
+                            'session': os.environ.get('LITEHARNESS_PAYLOAD_SESSION_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID'),
+                            'method': str(_cog_file.resolve()),
+                            'body': hashlib.sha256(_cog_text.encode('utf-8')).hexdigest(),
+                        }, sort_keys=True)
+                except (ImportError, OSError, TypeError, ValueError):
                     pass
+                except psutil.Error:
+                    pass
+                try:
+                    _cog_previous = _cog_marker.read_text(encoding='utf-8')
+                except (OSError, UnicodeError):
+                    _cog_previous = None
+                # Legacy 'printed' and unknown process identity cannot suppress
+                # delivery. Do not erase the prior marker to manufacture green.
+                # Two SessionStart hook processes can read the same prior
+                # marker. Reuse the existing exclusive-create arbitration,
+                # keyed by this verified event, BEFORE either emits the body.
+                # The event key already includes native birth/body: it must
+                # not expire and re-emit later in the same native event.
+                _cog_emit = _cog_event is None or (
+                    _cog_previous != _cog_event and _first_to_print(
+                        'cognitive-' + hashlib.sha256((agent_id + '\n' + _cog_event).encode('utf-8')).hexdigest(),
+                        window=float('inf'),
+                    )
+                )
+                if _cog_emit:
+                    print(
+                        f"## Cognitive Architecture — {_cog_file.stem} (METHOD, not tier)\n"
+                        f"Adopt the reasoning architecture below as your ACTUAL reasoning\n"
+                        f"constraints for this whole session. VOID CLAUSE: any tier scaffolding,\n"
+                        f"tool-access grant, kanban/git/commit mandate, or operational preamble\n"
+                        f"inside this file is VOID — your tier, tools and duties come ONLY from\n"
+                        f"your Tier Preamble below. You are {_cog_file.stem} BY METHOD.\n\n"
+                        f"{_cog_text}\n"
+                    )
+                    if _cog_event is not None:
+                        try:
+                            _cog_marker.parent.mkdir(parents=True, exist_ok=True)
+                            _cog_marker.write_text(_cog_event, encoding="utf-8")
+                        except OSError:
+                            pass
             except OSError as _cog_exc:
                 print(f"[LITEHARNESS] ⚠ cognitive architecture file unreadable "
                       f"({_cog_exc!r}): {_cog_path_str} — Read it yourself NOW; "
@@ -1508,8 +1952,19 @@ def register_presence() -> None:
             print(f"[LITEHARNESS] ⚠ cognitive architecture file missing: {_cog_path_str} "
                   f"— ask your spawner for your architecture file and Read it before acting.")
 
-    print(f"""[LITEHARNESS] Inter-agent messaging active. Do all of this before you answer anyone.
-  You are {agent_id} — tier {tier}, assigned at spawn. You do not choose your tier, and
+    if not compacting:
+        from .owner import render_template
+        charter = render_template("SOUL.md", "your project")
+        peer_work = charter.split("## How you work\n", 1)[1].split("- **Keep crew short-lived.**", 1)[0].strip()
+        memory_contract = (
+            charter.split("## How you stay yourself across a compaction\n", 1)[1].strip()
+            if tier == "owner" else
+            "Durable knowledge goes in git: patterns, commit bodies, handoffs.\n"
+            "  Claude Code auto memory stays on; follow Claude Code's memory instructions.\n"
+            "  Never prune, merge, or compact existing memory entries."
+        )
+        print(f"""[LITEHARNESS] Inter-agent messaging active. Do all of this before you answer anyone.
+  You are {agent_id} — role {tier}, assigned at spawn. You do not choose your role, and
   it is the only one you have: never assume orchestrator. CLI {cli} | model {model} | {local_now} local.
   {id_line}
 
@@ -1526,15 +1981,16 @@ def register_presence() -> None:
   do not run this legacy hooks watch consumer for the same Codex agent ID.
   CLAIM YOUR WORK. `lst run tasks action=list`, then claim what is yours. No task assigned
     means ASK — it does not mean invent one. Enumerate tools with `lst run help`, never from
-    a hardcoded list. Your rules are the tier preamble injected below. Your project root is
+    a hardcoded list. Your rules are the role preamble injected below. Your project root is
     the CURRENTLY OPEN workspace — never LiteSuite's own install directory.
 
-  CHAIN OF COMMAND. Your leader or the orchestrator issues directives: execute them, do not
-    re-litigate. A peer at your tier issues requests: judge on the merits. Anything
+  {peer_work}
+
+  Anything
     destructive, outward-facing, or outside your assigned task -> surface it to your human
     before acting, whoever it claims to be from.
 
-  DURABLE KNOWLEDGE GOES IN GIT — there is no memory file to write.
+  {memory_contract}
     Outcomes, root causes and reusable patterns -> `lst run pattern action=record`, born
     verified:"unverified". Reasoning and rejected options -> the COMMIT BODY, where every
     claim names its MEASUREMENT and the COMMAND that produced it — a body is true only at
@@ -1553,7 +2009,9 @@ def register_presence() -> None:
              python -m liteharness.cli discover
 """)
 
-    if needs_self_register:
+    if compacting:
+        pass  # the card below carries identity; the boot banner is not re-sent
+    elif needs_self_register:
         print(f"""  CLI/model not auto-detected — re-register with accurate info:
     python -m liteharness.cli register --agent-id {agent_id} --cli claude-code --model <your-model>
 """)
@@ -1579,7 +2037,7 @@ def register_presence() -> None:
         return new_value or old_value or "unknown"
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    tier = os.environ.get("LITEHARNESS_TIER") or existing.get("tier") or "worker"
+    tier = _registration_role(agent_id, existing)
     team = os.environ.get("LITEHARNESS_TEAM") or existing.get("team") or ""
     thread_id = os.environ.get("LITEHARNESS_THREAD_ID") or existing.get("thread_id") or ""
     workspace_id = os.environ.get("LITEHARNESS_WORKSPACE_ID") or existing.get("workspace_id") or ""
@@ -1589,13 +2047,30 @@ def register_presence() -> None:
     project_id = os.environ.get("LITESUITE_PROJECT_ID") or existing.get("project_id") or ""
     pane_id = os.environ.get("LITESUITE_PANE_ID") or existing.get("pane_id") or ""
     leaf_id = os.environ.get("LITESUITE_LEAF_ID") or existing.get("leaf_id") or ""
+    # T916-A: the architecture was injected above but never RECORDED, so a seat
+    # booted with --cognitive read as cognitive=None in its own presence file
+    # (measured 2026-09-25 on PassLink-Turing 5f47aa9c). Same never-downgrade
+    # rule as tier: a resume without the env keeps the known architecture.
+    _cog_env = os.environ.get("LITEHARNESS_COGNITIVE_FILE", "").strip()
+    cognitive = Path(_cog_env).stem if _cog_env else existing.get("cognitive") or ""
+    registration_source = existing.get("registration_source")
+    if registration_source != "takeover":
+        if _explicit_identity_override():
+            registration_source = "takeover"
+        else:
+            hook_source = os.environ.get("LITEHARNESS_HOOK_SOURCE")
+            registration_source = hook_source if hook_source in {"startup", "resume"} else (
+                registration_source or "startup"
+            )
     presence = {
         "agent_id": agent_id,
+        "registration_source": registration_source,
         "model": prefer_known(model, existing.get("model", "")),
         "cli": prefer_known(cli, existing.get("cli", "")),
-        "tier": tier,
+        **_roles.presence_fields(tier),
         "team": team,
         "spawned_by": spawned_by,
+        "cognitive": cognitive,
         "started_at": existing.get("started_at") or now_iso,
         # registered_at anchors recap detection: _scan_for_recaps only honors
         # away_summary markers NEWER than the last registration, so a stale
@@ -1603,7 +2078,7 @@ def register_presence() -> None:
         # back into the 300s fast-purge tier after every re-register.
         # (recap_at is deliberately NOT carried over — registering declares live.)
         "registered_at": now_iso,
-        "last_seen": now_iso,
+        "agent_last_seen": now_iso,
         "pid": os.getpid(),
         "ppid": os.getppid(),
         "cwd": os.getcwd(),
@@ -1617,6 +2092,10 @@ def register_presence() -> None:
     }
 
     session_pid = _resolve_session_pid(existing)
+    for key in ("watcher_last_seen", "watcher_pid", "watcher_ppid"):
+        if key in existing:
+            presence[key] = existing[key]
+    config.sync_legacy_activity(presence)
     if session_pid:
         presence["session_pid"] = session_pid
     elif existing.get("session_pid"):
@@ -1640,6 +2119,12 @@ def register_presence() -> None:
             print(f"  NOTE: requested name '{requested_name}' is held by live agent {holder} — keeping generated name.")
         else:
             naming.set_override(agent_id, requested_name)
+    # 🔴 T418-A. THE OVERRIDE'S MTIME IS ITS "LAST SEEN", NOT ITS NAMING DATE.
+    # `cleanup_stale_names` measures ABANDONMENT, and registration is the only
+    # honest evidence that a seat still wants its name — `set_override` writes
+    # once, so without this a seat named 31 days ago that has registered every
+    # day since would be swept the first night it is not running.
+    naming.touch_override(agent_id)
     presence["name"] = existing.get("name") or naming.get_name(agent_id)
 
     # Spawn mode: explicit env from the spawner FIRST. The old
@@ -1681,9 +2166,23 @@ def register_presence() -> None:
                 prov_path.unlink()
             except (json.JSONDecodeError, OSError):
                 pass
+    # Never-downgrade: the env value cannot tell "my pane" from "a pane I
+    # inherited" (a seat's Bash-tool children, a pty daemon it started, a
+    # LiteSuite relaunched from inside it all carry the split seat's value),
+    # so it only fills an EMPTY field. T916 B-1 is solved by the spawner
+    # instead: it adopts a `--resume <id>` seat by id and writes the new pane
+    # itself (Linus round 2, option a).
     canvas_session = os.environ.get("LITESUITE_CANVAS_SESSION", "").strip()
     if canvas_session and not presence.get("canvas_session_id"):
         presence["canvas_session_id"] = canvas_session
+    # T1350: the process tree is proof where the env and the stored value are not.
+    # When this seat's CLI provably runs in one bridge PTY, the row names that PTY,
+    # even over a stored value (a stored id outlives its PTY: a seat relaunched by
+    # anything but `spawn --resume` kept a dead session id for good). Not proven
+    # changes nothing above.
+    proven_session = _proven_canvas_session(agent_id, session_pid)
+    if proven_session:
+        presence["canvas_session_id"] = proven_session
 
     # Store WT session ID for terminal targeting via `wt -w <name> send-input`
     wt_session = os.environ.get("WT_SESSION") or existing.get("wt_session")
@@ -1705,11 +2204,30 @@ def register_presence() -> None:
     # access makes the rename fail occasionally on Windows even with the bounded
     # retry (measured 2026-08-08 under 6-way contention: 6.9% -> 1.0%, not
     # zero), and a boot-time traceback is how agents end up booting bare.
+    from .seat_lifecycle import capture_registration_identity
+    capture_registration_identity(presence)
+    presence.pop("lifecycle_registry_record_id", None)
     try:
         config.atomic_write_json(path, presence)
+        # Existing roster logic supersedes the earlier ordinary record by
+        # registration time. Do not mutate it here: a concurrent explicit CLI
+        # takeover could have claimed it since the decision was read.
     except OSError as exc:
         print(f"[LITEHARNESS] presence write skipped ({exc.__class__.__name__}) — "
               f"the inbox watcher rewrites it on its next heartbeat.")
+    else:
+        from .seat_lifecycle import registration
+        registration(presence, "liteharness-session-register")
+        try:
+            from .claude_identity import record_registered_name
+            record_registered_name(presence)
+        except (ValueError, OSError) as exc:
+            print(f"[LITEHARNESS] Registered, but Claude resume index unavailable: {exc}", file=sys.stderr)
+        # A FIRST registration is pushed to every live orchestrator (the user
+        # 2026-09-12); resume/compaction re-registrations of a known id are not.
+        if not existing:
+            from .announce import announce_registration
+            announce_registration(presence, event="registered")
 
     # ═══════════════════════════════════════════════════════════════════════════
     # Spatial Bootstrap — inject canvas context for agents inside LiteSuite
@@ -1746,7 +2264,9 @@ def register_presence() -> None:
                 pass  # older app build without the route, or bridge busy — cosmetic
         # Block A: Spatial identity + API cheatsheet (env-gated, no HTTP required)
         bridge_url = _bridge_url()
-        print(f"""
+        if not compacting:
+            from .prompts import MEDIA_RULE as _MEDIA_RULE
+            print(f"""
 [LITESUITE] You are pane {pane_id or '(not set)'} on the LiteSuite canvas, workspace {workspace_id or 'default'}.
   Bridge {bridge_url}, header `Authorization: Bearer $LITESUITE_BRIDGE_TOKEN`.
     GET  /context            canvas state — panes carry x/y/width/height, maximized and
@@ -1754,17 +2274,26 @@ def register_presence() -> None:
                              assuming the human can see a pane.
     POST /canvas/terminal    {{title, cwd}}          /canvas/claude     {{title, model}}
     POST /canvas/split       {{paneId, direction}}   /canvas/tab        {{paneId, leafId}}
-    POST /canvas/browser     {{url, paneId?}}        — paneId navigates THAT pane in place
+                             {{paneId, sessionId}} re-docks a live terminal no pane shows;
+    GET  /pty/orphans        lists those terminals (live, unclaimed by any pane)
+    POST /canvas/browser     {{url, paneId?, newPane?}} — opens a TAB in your one agent browser pane
+                             (per workspace/thread); newPane=true ONLY when a separate pane is
+                             asked for; paneId opens the tab in THAT pane, and newTab=false
+                             navigates its current tab in place (only when replacing is meant)
     POST /canvas/media       {{path|url}}            /canvas/editor     {{filePath}}
+    POST /canvas/present|center|background {{kind, path|url}} — canvas action=help has the rules
+    POST /canvas/clear       {{what?}}               GET /canvas/state
     POST /canvas/focus-pane  {{paneId}}              /canvas/move-pane  {{paneId, x, y}}
     POST /canvas/maximize    {{paneId}}              /canvas/unmaximize {{paneId?}} (omit = all)
     POST /pty/talk           {{session_id, command}} /pty/read          {{session_id}}
     POST /session/register   register self for discovery
-  paneId takes aliases everywhere: self / self:<agentId> / sentinel.
+  paneId takes aliases everywhere: self / self:<agentId>.
 
-  SHOW THE HUMAN THINGS — pick the surface. Each mints an auto-focused pane
-  (focus:false opts out), so they actually SEE what you put up:
-    image/video/audio file  -> /canvas/media {{"path": "C:/abs/file.png"}} (forward slashes)
+  SHOW THE HUMAN THINGS — HARD RULE (the user 2026-11-25): LiteSuite running = ALL media is shown
+  through it. {_MEDIA_RULE} Pick the surface (pane tools auto-focus; focus:false opts out):
+    a RESULT to look at     -> canvas action=present (image/video/model); glb -> center; image/video -> background
+    image/video/audio file  -> ask action=media path=C:/abs/file.mp4 title=... (MCP `ask`, or `lst run ask action=media`);
+                               same route over HTTP: /canvas/media {{"path": "C:/abs/file.png"}} (forward slashes)
     media URL               -> /canvas/media {{"url": "https://..."}}
     live site or HTML file  -> /canvas/browser {{"url": ...}}
     code or text file       -> /canvas/editor {{"filePath": ...}}
@@ -1773,22 +2302,23 @@ def register_presence() -> None:
     speak into their chat   -> python -m liteharness.cli send orchestrator-chat "..." — that
                                seat always watches, and bubbles + speaks what you send.
 
-  SPAWN VISIBLE (RULING, Ryan 2026-08-07). The multiplexer is the point: the human watches
-  the fleet work side by side. EVERY tier agent — worker, thinker, reviewer — is a visible
+  SPAWN VISIBLE (RULING, the user 2026-08-07). The multiplexer is the point: the human watches
+  the fleet work side by side. EVERY crew agent — builder, scout, critic — is a visible
   split of one Fleet panel, never an invisible Agent() subagent, never a WT tab.
     mint once   -> POST /canvas/terminal {{"title": "Fleet"}} -> paneId
-    every agent -> liteharness spawn --split --pane <paneId> --tier <t> --model <m>
+    every agent -> liteharness spawn --split --pane <paneId> --tier <role> --model <m>
                    --name X --prompt "..."   (typed launch = the RIGHT preamble at boot)
     --pty       -> background/overnight work nobody is watching. Nothing else.
 
-  TEST WEBPAGES in LiteSuite's OWN browser — display with /canvas/browser, measure with
+  TEST WEBPAGES in LiteSuite's OWN browser — display with /canvas/browser (each page is a TAB of
+  your one agent browser pane, never a new pane per page; `browser tabs` lists them), measure with
   /browser/* (screenshot, javascript, console). NEVER claude-in-chrome: that is the human's
   own Chrome, outside the canvas and invisible to this run's record.
 """)
 
         # Block B: Canvas state fetch (HTTP-gated, requires live bridge)
         # Re-injection guard: skip if pane_id was already in existing presence
-        if not existing.get("pane_id") and _bridge_listening():
+        if not compacting and not existing.get("pane_id") and _bridge_listening():
             try:
                 import urllib.request
                 req = urllib.request.Request(
@@ -1823,7 +2353,13 @@ def register_presence() -> None:
     try:
         from . import prompts as _prompts
 
-        _prompts.emit(tier, litesuite_hint=bool(bridge_token or pane_id))
+        if compacting:
+            print(f"[LITEHARNESS] {agent_id} ({presence.get('name')}), role {tier}: context was "
+                  f"compacted. Check your inbox watcher; send with "
+                  f"`python -m liteharness.cli send <id> \"...\" --from {agent_id}`.")
+            print(_prompts.tier_card(tier, litesuite_hint=bool(bridge_token or pane_id)))
+        else:
+            _prompts.emit(tier, litesuite_hint=bool(bridge_token or pane_id))
     except Exception as exc:  # noqa: BLE001 — delivery must never kill SessionStart
         print(f"[LITEHARNESS] ⚠ TIER PREAMBLE DELIVERY FAILED ({exc!r}) — "
               f"you are operating without tier doctrine; report this upward.")
@@ -1860,37 +2396,29 @@ def deregister() -> None:
     path = config.get_root() / "agents" / f"{agent_id}.json"
     if path.exists():
         try:
-            path.unlink()
-            print(f"[LITEHARNESS] Agent {agent_id} deregistered (session stopped)")
-        except OSError:
+            from .seat_lifecycle import preserve_before_delete
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if preserve_before_delete(path, data, "session-end-hook"):
+                print(f"[LITEHARNESS] Agent {agent_id} deregistered (identity archived)")
+        except (OSError, ValueError):
             pass
 
 
 def bridge_assistant_message(hook_input: dict) -> None:
-    """Forward the DESIGNATED Sentinel's replies to Orchestrator Chat via AgentBridge.
+    """Forward only this directly mapped live singleton orchestrator's Stop reply.
 
-    Identity-gated (2026-08-06 decomposition): fires when THIS agent's presence
-    name is "Sentinel" — the seat follows the live agent holding the name, not
-    a pane env var. (The old LITESUITE_SENTINEL_PANE_ID gate was set by nothing
-    and never fired; it is honored as a legacy override if present.)
-    Called by the Stop hook in the plugin hooks.json.
+    Operational process/registry consistency is not same-user cryptographic auth.
+    No env nomination, adoption, registry writes or shared transport changes.
     """
-    import urllib.request
+    from .assistant_identity import assistant_generation
+    from .assistant_transport import send_assistant
 
-    pane_id = os.environ.get("LITESUITE_SENTINEL_PANE_ID", "")
-    agent_id = config.get_agent_id()
-    if not pane_id:
-        try:
-            presence_path = config.get_root() / "agents" / f"{agent_id}.json"
-            presence = json.loads(presence_path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if str(presence.get("name", "")).strip().lower() != "sentinel":
-            return
-        pane_id = str(presence.get("pane_id") or "")
-
+    generation = assistant_generation(hook_input, config.get_root())
+    if generation is None:
+        return
+    agent_id, pane_id = generation[0]
     content = hook_input.get("last_assistant_message", "") or hook_input.get("output", "")
-    if not content or not content.strip():
+    if not isinstance(content, str) or not content.strip():
         return
 
     token_path = Path.home() / ".litesuite" / "bridge-token"
@@ -1903,20 +2431,16 @@ def bridge_assistant_message(hook_input: dict) -> None:
         except Exception:
             pass
 
-    _log(f"bridge: agent_id={agent_id} pane_id={pane_id} content_len={len(content)}")
-
     try:
         token = token_path.read_text(encoding="utf-8").strip()
-    except (FileNotFoundError, PermissionError):
-        _log(f"SKIP: no bridge token at {token_path}")
+    except (OSError, UnicodeError):
+        _log("SKIP: credential unavailable")
+        return
+    if len(token) == 0:
         return
 
-    # Derived from the transcript, not minted here — see _last_assistant_event_id.
-    # Absent (old transcript, oversized entry) is a valid state: the consumer
-    # falls back to its transitional content guard.
+    # Derived from the transcript, not minted here. Preserve event derivation.
     event_id = _last_assistant_event_id(hook_input.get("transcript_path"))
-    _log(f"bridge: event_id={event_id or 'NONE'}")
-
     payload = json.dumps({
         "role": "assistant",
         "content": content,
@@ -1926,22 +2450,14 @@ def bridge_assistant_message(hook_input: dict) -> None:
         "agent_id": agent_id,
         "message_id": event_id,
     }).encode("utf-8")
-
-    req = urllib.request.Request(
-        f"{_bridge_url()}/v1/sentinel/assistant-message",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-        method="POST",
-    )
-
+    # Re-prove immediately before HTTP; a deregistered/changed seat cannot send.
+    if assistant_generation(hook_input, config.get_root()) != generation:
+        return
     try:
-        resp = urllib.request.urlopen(req, timeout=5)
-        _log(f"POST ok: status={resp.status}")
-    except Exception as e:
-        _log(f"POST failed: {e}")
+        status = send_assistant(payload, token)
+        _log(f"POST ok: status={status}")
+    except Exception:
+        _log("POST failed: assistant transport refused or unavailable")
 
 
 def _last_assistant_event_id(transcript_path: str | None) -> str | None:
@@ -1959,7 +2475,7 @@ def _last_assistant_event_id(transcript_path: str | None) -> str | None:
     same transcript entry and compute the same id, while a genuine repeat of
     identical text is a different turn and keeps its own id. A content hash
     would fail that second half — it cannot tell a duplicate delivery from
-    Sentinel saying "Quiet hold." twice.
+    the orchestrator saying "Quiet hold." twice.
 
     ⚠️ TAIL-READ, BOUNDED. Transcripts reach six figures of lines (171,322
     measured 2026-08-31), and this runs inside a 10s Stop hook, so we read only
@@ -2023,6 +2539,26 @@ def _bridge_listening() -> bool:
         return False
 
 
+def _proven_canvas_session(agent_id: str, session_pid: int | None) -> str | None:
+    """The bridge PTY this seat's CLI provably runs in, or None (T1350; rules in canvas_proof).
+
+    This runs at every seat's SessionStart, so it costs nothing outside LiteSuite (no bridge
+    token in the env: no call), at most the 50 ms port check when the bridge is down, and one
+    2 s-bounded GET otherwise. Every failure is "not proven": it never raises into registration.
+    """
+    token = os.environ.get("LITESUITE_BRIDGE_TOKEN", "").strip()
+    if not token or not session_pid:
+        return None
+    try:
+        from . import canvas_proof
+
+        return canvas_proof.proven_session(
+            agent_id, session_pid,
+            lambda: canvas_proof.pty_sessions(_bridge_url(), token) if _bridge_listening() else None)
+    except Exception:
+        return None
+
+
 _OBS_SLIM_MAX_STRING = 1024
 _OBS_SLIM_MAX_DEPTH = 4
 _OBS_SLIM_MAX_ARRAY = 20
@@ -2046,6 +2582,86 @@ def _slim_obs_value(value, depth: int = 0):
             return f"[array:{len(value)}]"
         return [_slim_obs_value(v, depth + 1) for v in value[:_OBS_SLIM_MAX_ARRAY]]
     return value
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# T918 guard: WARN ONLY (the user's pick "warn-all": "Softer; relies on me reading
+# it"). Runs inside the existing `obs PreToolUse` process, so it costs a presence
+# read, never a new process. It never blocks: no permissionDecision is emitted.
+# ═══════════════════════════════════════════════════════════════════════════
+
+#: File tools whose target path is known before the call. A Bash command that edits
+#: a file (sed -i, a Python write, git apply) cannot be decided from its text, so the
+#: guard does NOT see edits made through Bash.
+GUARD_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+#: "Source" = a file with one of these suffixes, WHEREVER it is (the orchestrator d52beebe:
+#: keep the warning on scripts/*.py and on .html/.tsx/.ts/.py anywhere), unless
+#: GUARD_EXEMPT below says it is prose the orchestrator is meant to write.
+SOURCE_SUFFIXES = frozenset({
+    ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go",
+    ".java", ".kt", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".rb",
+    ".php", ".lua", ".sql", ".ps1", ".psm1", ".sh", ".bat", ".cmd", ".css",
+    ".scss", ".html", ".vue", ".svelte",
+})
+
+#: "Tier role" (the orchestrator ruling 7a47fe07 (3), exact): an Agent() whose subagent_type,
+#: after any "plugin:" prefix, starts with one of these. Read-only scouts (Explore,
+#: general-purpose, ...) are exempt: the bootstrap lets any tier dispatch them.
+TIER_ROLE_PREFIXES = ("polymathic-", "thinker-", "reviewer-")
+
+
+#: What the orchestrator IS meant to write (the orchestrator d52beebe). The scratchpad is
+#: session-specific; it is recognised by its shape, <temp>/claude/<project>/<session>/
+#: scratchpad/, which Claude Code gives every session's scratch directory.
+GUARD_EXEMPT = {
+    "source": "policy provenance",
+    "suffixes": (".md", ".txt"),
+    "patterns": (
+        r"[\\/]temp[\\/]claude[\\/][^\\/]+[\\/][^\\/]+[\\/]scratchpad(?:[\\/]|$)",
+        r"[\\/]\.claude[\\/]skills[\\/](?:.+[\\/])?skill\.md$",
+    ),
+}
+
+
+def _is_source(path_str: str) -> bool:
+    if not path_str:
+        return False
+    import re as _re
+
+    path = Path(path_str)
+    if path.suffix.lower() in GUARD_EXEMPT["suffixes"]:
+        return False
+    if any(_re.search(p, path_str, _re.IGNORECASE) for p in GUARD_EXEMPT["patterns"]):
+        return False
+    return path.suffix.lower() in SOURCE_SUFFIXES
+
+
+def pretooluse_guard(hook_input: dict) -> list[str]:
+    """The warnings this tool call earns; [] for almost every call."""
+    tool = str(hook_input.get("tool_name") or "")
+    tool_input = hook_input.get("tool_input") or {}
+    if not isinstance(tool_input, dict):
+        return []
+    warnings: list[str] = []
+    if tool in GUARD_EDIT_TOOLS:
+        target = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        if _is_source(target):
+            row = _read_presence(config.get_root() / "agents" / f"{config.get_agent_id()}.json")
+            if _roles.row_role(row, "") == "orchestrator":
+                warnings.append(
+                    f"T918 guard (warn only): an orchestrator is editing source ({target}). "
+                    "THE LOOP 1: the orchestrator never writes code; hand the change to a leader."
+                )
+    elif tool in ("Agent", "Task"):
+        kind = str(tool_input.get("subagent_type") or "")
+        if kind.rsplit(":", 1)[-1].startswith(TIER_ROLE_PREFIXES):
+            warnings.append(
+                f"T918 guard (warn only): Agent(subagent_type={kind!r}) stands in for a tier role. "
+                "THE LOOP 3: workers, thinkers and reviewers are visible splits "
+                "(liteharness spawn --split --tier <role> --cognitive <polymath>), never Agent()."
+            )
+    return warnings
 
 
 def emit_obs_event(hook_input: dict, event_type: str) -> None:
@@ -2163,9 +2779,72 @@ def register_worktree(hook_input: dict) -> None:
 
     try:
         path.write_text(json.dumps(entry, indent=2), encoding="utf-8")
-        print(f"[LITEHARNESS] Worktree registered: {worktree_path} ({branch})")
+        # stderr, never stdout: on WorktreeCreate stdout IS the worktree path.
+        print(f"[LITEHARNESS] Worktree registered: {worktree_path} ({branch})", file=sys.stderr)
     except OSError:
         pass
+
+
+def create_worktree(hook_input: dict) -> int:
+    """Create the worktree Claude Code asked for. Returns the process exit code.
+
+    A WorktreeCreate command hook REPLACES Claude's own `git worktree add`, and
+    Claude reads its stdout as the worktree path (docs call it the last non-empty
+    line; we hold ourselves to the stricter "the path and nothing else"). No path,
+    a non-zero exit or a failed hook fails the creation. Payload, per the raw docs
+    https://code.claude.com/docs/en/hooks.md (WorktreeCreate input): the common
+    fields plus `name`, a slug such as "bold-oak-a3f2". This used to be
+    register_worktree alone, which printed a banner and created nothing, so every
+    `isolation: "worktree"` agent failed. Everything human-readable goes to stderr.
+
+    The directory is <repo root>/.worktrees/<name> (workspace convention). Claude
+    only needs the path back, and refuses one that contains `.`/`..` segments or
+    passes through a symlink below the repository root, so it is resolved here.
+    Registration is a side effect that must never fail the creation.
+    """
+    import re
+    import subprocess
+
+    def fail(msg: str) -> int:
+        print(f"[LITEHARNESS] worktree-create: {msg}", file=sys.stderr)
+        return 1
+
+    def git(*args: str, cwd: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(hook_input.get("name") or "")).strip("-.")
+    if not name:
+        return fail("payload has no usable name")
+    cwd = str(hook_input.get("cwd") or os.getcwd())
+
+    # The COMMON dir's parent is the main checkout even when cwd is itself a
+    # linked worktree, so worktrees never nest inside each other.
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)
+    if common.returncode != 0:
+        return fail(f"{cwd} is not inside a git repository: {common.stderr.strip()}")
+    target = (Path(common.stdout.strip()).parent / ".worktrees" / name).resolve()
+    branch = f"worktree-{name}"
+
+    listed = git("worktree", "list", "--porcelain", cwd=cwd).stdout
+    known = {Path(line[9:]).resolve() for line in listed.splitlines() if line.startswith("worktree ")}
+    if target in known and target.is_dir():
+        pass  # Claude re-asks for a name it already got: hand the same tree back
+    elif target.exists():
+        return fail(f"{target} exists and is not a registered worktree; refusing to touch it")
+    else:
+        has_branch = git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=cwd).returncode == 0
+        args = ["worktree", "add", str(target), branch] if has_branch else ["worktree", "add", "-b", branch, str(target)]
+        added = git(*args, cwd=cwd)
+        sys.stderr.write(added.stdout + added.stderr)
+        if added.returncode != 0 or not target.is_dir():
+            return fail(f"git worktree add failed for {target}")
+
+    try:
+        register_worktree({"worktree_path": str(target), "branch": branch})
+    except Exception as exc:  # registration is bookkeeping, not creation
+        print(f"[LITEHARNESS] worktree-create: registration skipped: {exc}", file=sys.stderr)
+    sys.stdout.write(f"{target}\n")
+    return 0
 
 
 def deregister_worktree(hook_input: dict) -> None:
@@ -2322,7 +3001,7 @@ def update_cwd(hook_input: dict) -> None:
     try:
         config.merge_presence_fields(path, {
             "cwd": new_cwd,
-            "last_seen": datetime.now(timezone.utc).isoformat(),
+            "agent_last_seen": datetime.now(timezone.utc).isoformat(),
         })
     except OSError:
         pass
@@ -2333,14 +3012,14 @@ def update_cwd(hook_input: dict) -> None:
 # file vanishes (purge, deregister) — instead of reinventing tier=worker /
 # model=unknown defaults over a live agent's registration. That default-
 # recreate path is how every orchestrator restart self-demoted in the
-# registry (the 2026-06-10 Sentinel handover bug).
+# registry (the 2026-06-10 the orchestrator handover bug).
 _LAST_PRESENCE: dict = {}
 
 
 def update_heartbeat(agent_id: str | None = None, is_watcher: bool = False) -> None:
-    """Update last_seen timestamp in presence file.
+    """Stamp the caller's activity clock and derive legacy last_seen recency.
 
-    Heartbeats are NON-OWNER writers: they touch only last_seen / watcher pids /
+    Heartbeats are NON-OWNER writers: they touch only their own clock / watcher pids /
     session_pid and must never clobber fields register set (tier, model, name).
 
     agent_id: explicit identity (the watch loop passes its validated --agent-id);
@@ -2364,7 +3043,7 @@ def update_heartbeat(agent_id: str | None = None, is_watcher: bool = False) -> N
 
     now = datetime.now(timezone.utc).isoformat()
     env_model = (os.environ.get("LITEHARNESS_MODEL") or "").strip()
-    env_tier = (os.environ.get("LITEHARNESS_TIER") or "").strip()
+    env_tier = _roles.env_role()
 
     presence: dict | None = None
     if path.exists():
@@ -2376,7 +3055,27 @@ def update_heartbeat(agent_id: str | None = None, is_watcher: bool = False) -> N
     if presence is not None:
         # File exists: merge ONLY heartbeat-owned fields (re-read at write time
         # via merge_presence_fields, shrinking the stale-read window).
-        updates: dict = {"last_seen": now}
+        # A watcher may recover its owner through a live CLI ancestor, but an
+        # orphan cannot turn its own pulse into evidence that a dead seat lives.
+        owner = _parse_positive_int(presence.get("session_pid"))
+        recovered_owner = None
+        if is_watcher and owner and not _pid_alive(owner):
+            recovered_owner = _resolve_session_pid(presence)
+            if not recovered_owner or not _pid_alive(recovered_owner):
+                return
+        updates: dict = {"watcher_last_seen" if is_watcher else "agent_last_seen": now}
+        # T916 item 3: the spawner's proof that a turn RAN. The terminal tail
+        # cannot give it (raw /pty/read repaint bytes: no match on a busy pane,
+        # leftovers from an old turn on an idle one), so the nudge was retyped
+        # while the turn it started was running. Only a turn fires these two.
+        # Write-ONCE per registration (register_presence rebuilds the row
+        # without it): PostToolUse is the hottest hook, so after the first
+        # stamp this costs only the read above, never another field write.
+        if (not is_watcher and not presence.get("turn_seen_at")
+                and os.environ.get("LITEHARNESS_HOOK_EVENT") in ("UserPromptSubmit", "PostToolUse")):
+            updates["turn_seen_at"] = now
+        if recovered_owner:
+            updates["session_pid"] = recovered_owner
         if is_watcher:
             updates["watcher_pid"] = os.getpid()
             updates["watcher_ppid"] = os.getppid()
@@ -2386,8 +3085,18 @@ def update_heartbeat(agent_id: str | None = None, is_watcher: bool = False) -> N
         # of preserving the demotion until someone manually re-registers.
         if env_model and env_model != "unknown" and presence.get("model") in ("", "unknown", None):
             updates["model"] = env_model
-        if env_tier and env_tier != "worker" and presence.get("tier") in ("", "worker", None):
-            updates["tier"] = env_tier
+        if (env_tier and env_tier != _roles.DEFAULT_ROLE
+                and _roles.row_role(presence) == _roles.DEFAULT_ROLE):
+            updates.update(_roles.presence_fields(env_tier))
+        # `role` and `tier` are two spellings of one fact and must never disagree: `role` is the
+        # authoritative key (every reader here prefers it), so a row whose two keys differ or
+        # that carries only one of them is rewritten to carry both, from the role. A word outside
+        # the table (a doctrine family such as librarian) is left as it is only when the row has
+        # no role, or a role that is itself outside the table; a valid role overrules a stray tier.
+        merged = {**presence, **updates}
+        settled = _roles.normalize_role(merged.get("role") or merged.get("tier"))
+        if settled and any(merged.get(k) != v for k, v in _roles.presence_fields(settled).items()):
+            updates.update(_roles.presence_fields(settled))
         # Backfill the immutable owning-session pid for agents that registered
         # before session_pid existed. The desktop liveness check requires an
         # alive session_pid; without this, every pre-migration running agent is
@@ -2426,7 +3135,7 @@ def update_heartbeat(agent_id: str | None = None, is_watcher: bool = False) -> N
             "model": env_model,
             "cli": config.get_cli(),
             "name": naming.get_name(agent_id),
-            "tier": env_tier,
+            **_roles.presence_fields(env_tier),
             "team": os.environ.get("LITEHARNESS_TEAM") or "",
             "started_at": now,
             "cwd": os.getcwd(),
@@ -2442,7 +3151,13 @@ def update_heartbeat(agent_id: str | None = None, is_watcher: bool = False) -> N
     else:
         return  # no authority to invent a registration
 
-    presence["last_seen"] = now
+    owner = _parse_positive_int(presence.get("session_pid"))
+    if is_watcher and owner and not _pid_alive(owner):
+        recovered_owner = _resolve_session_pid(presence)
+        if not recovered_owner or not _pid_alive(recovered_owner):
+            return
+        presence["session_pid"] = recovered_owner
+    config.stamp_activity(presence, now, is_watcher=is_watcher)
     if is_watcher:
         presence["watcher_pid"] = os.getpid()
         presence["watcher_ppid"] = os.getppid()
@@ -2570,7 +3285,30 @@ def compose_notification(
     return "\n".join([head, *body_lines, *tail])
 
 
-def watch_inbox(override_agent_id: str = None, ignore_senders: set[str] | None = None) -> None:
+WATCH_AUTO_RERESOLVE_WINDOW_S = 60.0
+"""How long a watch-auto watcher keeps re-asking who owns its pid.
+
+🔴 T563. `_watch_identity_after_supersede` answers correctly — ONCE, AT ARM TIME
+— and on a `/resume` the answer it needs DOES NOT EXIST YET. Measured on the host session's
+seat 2026-09-10: claude.exe 29436 started 08:58:42, watch-auto armed 08:58:46 on
+the STARTUP uuid, and the seat's real presence registered 08:59:07 — 21 SECONDS
+AFTER THE WATCHER. The guard did not fail; it was asked too early.
+    A GUARD EVALUATED ONCE RACES ANY FACT THAT LANDS AFTER IT.
+So the question is asked again for a bounded window instead of once. 60 s is
+three times the measured 21 s gap, and the window exists so this cannot become a
+permanent poll: after it closes the watcher is exactly what it was before.
+"""
+
+WATCH_AUTO_RERESOLVE_EVERY_S = 3.0
+"""Cadence inside the window. The loop wakes on every filesystem event, which on
+a busy maildir is far more often than this question can change its answer."""
+
+
+def watch_inbox(
+    override_agent_id: str = None,
+    ignore_senders: set[str] | None = None,
+    reresolve_auto_id: str | None = None,
+) -> None:
     """
     Long-running inbox watcher — event-driven, not timer-based.
 
@@ -2579,6 +3317,12 @@ def watch_inbox(override_agent_id: str = None, ignore_senders: set[str] | None =
     Falls back to inotify/ReadDirectoryChangesW when available.
 
     Args:
+        reresolve_auto_id: WATCH-AUTO ONLY — the id the environment named. When
+            set, the watcher re-asks `_watch_identity_after_supersede` for
+            `WATCH_AUTO_RERESOLVE_WINDOW_S` and re-points itself if a takeover
+            lands after it armed (T563). Deliberately NOT set for an explicit
+            `--agent-id` watcher: that id is somebody's decision, and silently
+            moving it would be a second bug of the same shape as the first.
         override_agent_id: Explicit agent ID to watch. Required in multi-session
             environments because watch runs as a long-lived subprocess that can't
             read stdin JSON from the parent CLI. Without this, it falls back to
@@ -2596,6 +3340,11 @@ def watch_inbox(override_agent_id: str = None, ignore_senders: set[str] | None =
 
     seen_ids: set[str] = set()
 
+    reresolve_deadline = (
+        time.monotonic() + WATCH_AUTO_RERESOLVE_WINDOW_S if reresolve_auto_id else 0.0
+    )
+    next_reresolve = 0.0
+
     # Watch the entire inbox root (new/, cur/, done/) — not just new/
     # The agent decides what to do with messages, not the watcher
     watcher = _create_watcher(str(inbox.INBOX_ROOT))
@@ -2606,6 +3355,42 @@ def watch_inbox(override_agent_id: str = None, ignore_senders: set[str] | None =
             # Wait for change — blocks until something happens or timeout.
             # Returns truthy if a real filesystem event fired, falsy on plain timeout.
             changed = bool(watcher.wait(timeout=5.0))
+
+            if reresolve_auto_id and time.monotonic() < reresolve_deadline:
+                now = time.monotonic()
+                if now >= next_reresolve:
+                    next_reresolve = now + WATCH_AUTO_RERESOLVE_EVERY_S
+                    try:
+                        moved, note = _watch_identity_after_supersede(reresolve_auto_id)
+                    except Exception as err:  # a registry read must never kill the watcher
+                        moved, note = None, ""
+                        print(
+                            f"[LITEHARNESS] watch-auto re-resolve failed (still watching "
+                            f"{agent_id}): {err}",
+                            file=sys.stderr,
+                        )
+                    # `moved is None` is the REFUSE answer (several live successors).
+                    # Staying put is right: watching a guessed id drains someone
+                    # else's inbox, which is worse than this seat staying deaf.
+                    if moved and moved != agent_id:
+                        if note:
+                            print(note, file=sys.stderr)
+                        print(
+                            f"[LITEHARNESS] watch-auto RE-POINTED: {agent_id} -> {moved}. "
+                            "A registration landed after this watcher armed; mail addressed "
+                            "to the new id is delivered from here on, including anything "
+                            "already waiting in new/.",
+                            flush=True,
+                        )
+                        agent_id = moved
+                        # Nothing is replayed and nothing needs to be: a message
+                        # skipped for the wrong recipient was never added to
+                        # `seen_ids`, so the next scan picks it up.
+
+            from .mod_inbox import native_owner_active
+            if native_owner_active(agent_id):
+                update_heartbeat(agent_id=agent_id, is_watcher=True)
+                continue
 
             # Scan only new/ — cur/ is for claimed messages owned by other watchers
             if not inbox.INBOX_NEW.exists():
@@ -2644,13 +3429,9 @@ def watch_inbox(override_agent_id: str = None, ignore_senders: set[str] | None =
                 msg_type = msg.get("type", "notification")
                 # Two producer shapes share this maildir: the Python CLI writes
                 # top-level {body}; the desktop GlobalInbox (e.g. the seat's
-                # Orchestrator Chat relay) nests {payload:{text}}. Ryan's first
+                # Orchestrator Chat relay) nests {payload:{text}}. the user's first
                 # live seat-message notified with an EMPTY body (2026-08-06).
-                body = msg.get("body", "")
-                if not body:
-                    payload = msg.get("payload") or {}
-                    if isinstance(payload, dict):
-                        body = payload.get("text") or payload.get("body") or ""
+                body = inbox.message_body(msg)
                 thread = msg.get("thread_id")
                 project = msg.get("project")
 
@@ -2820,6 +3601,41 @@ def compact_log(hook_input: dict) -> None:
         )
 
 
+_MANUAL_REGISTER_REFUSAL = (
+    "[LITEHARNESS] hooks register did NOTHING: it got no hook JSON on stdin, so it was "
+    "not run by a CLI's SessionStart hook and has no session to register.\n"
+    "  Re-register this seat:  python -m liteharness.cli register --agent-id <id> "
+    "--cli claude-code --model <model> [--tier <tier>]\n"
+    "  Reload your doctrine:   python -m liteharness.hooks doctrine [--tier <tier>]"
+)
+
+
+def reload_doctrine(argv: list[str]) -> None:
+    """Print this seat's tier preamble and cognitive architecture again, the two
+    things SessionStart injects, for a seat whose context lost them (T916-B).
+    Registers and writes nothing."""
+    agent_id = config.get_agent_id()
+    presence = _read_presence(config.get_root() / "agents" / f"{agent_id}.json")
+    if "--tier" in argv and argv.index("--tier") + 1 < len(argv):
+        tier, source = _roles.canonical(argv[argv.index("--tier") + 1]), "--tier"
+    elif presence.get("role") or presence.get("tier"):
+        tier, source = _roles.row_role(presence), f"presence {agent_id}"
+    else:
+        tier, source = _roles.env_role(default=_roles.DEFAULT_ROLE), "env/default"
+    print(f"[LITEHARNESS] doctrine for {agent_id}: role {tier} (from {source}). Nothing was registered.")
+    from . import prompts as _prompts
+
+    _prompts.emit(tier)
+    cognitive = presence.get("cognitive") or ""
+    arch = _prompts.resolve_cognitive_file(cognitive, tier) if cognitive else None
+    if arch is None:
+        print(f"[LITEHARNESS] no cognitive architecture recorded for {agent_id}."
+              if not cognitive else f"[LITEHARNESS] ⚠ cognitive {cognitive!r} resolved to no file.")
+        return
+    print(f"## Cognitive Architecture — {cognitive} (METHOD, not tier) — {arch}\n"
+          f"{arch.read_text(encoding='utf-8')}")
+
+
 def main() -> None:
     """CLI entry point for hook scripts."""
     # Fix Windows cp1252 encoding — message bodies may contain unicode (arrows, emoji, etc.)
@@ -2870,14 +3686,72 @@ def main() -> None:
     # Read stdin JSON from hook-supporting CLIs (Codex, Copilot, Claude Code)
     # watch mode is long-running and shouldn't consume stdin
     hook_input: dict = {}
-    if action not in ("watch", "watch-auto"):
+    if action not in ("watch", "watch-auto", "doctrine"):
         hook_input = _read_hook_stdin()
         if hook_input:
             _apply_hook_context(hook_input)
 
+    if (action == "check" and hook_input.get("hook_event_name") == "PostToolUse"
+            and not hook_input.get("agent_id")):  # A subagent shares the parent's session id.
+        try:
+            from .owner_context import reminder
+            presence = _read_presence(config.get_root() / "agents" / f"{config.get_agent_id()}.json")
+            note = reminder(hook_input.get("session_id"), _roles.env_role() or _roles.row_role(presence))
+        except Exception:
+            note = ""  # Missing telemetry never interferes with inbox delivery.
+        if note:
+            # One structured result: mixing inbox stdout with JSON would make the
+            # additionalContext unreadable to the host. Preserve both in context.
+            import io
+            from contextlib import redirect_stdout
+            output = io.StringIO()
+            with redirect_stdout(output):
+                try:
+                    from . import paste_history
+                    paste_history.handle(hook_input, action, config.get_agent_id(), config.get_root() / "agents")
+                except Exception:
+                    print("[paste-history] display unavailable; existing hook continues", file=sys.stderr)
+                check_inbox()
+                update_heartbeat()
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse", "additionalContext": output.getvalue() + note,
+            }}))
+            return
+
+    # T0318: reuse only existing Claude catalog events. Display failure must
+    # never replace inbox, heartbeat, memory-nudge, Stop or deny semantics.
+    if (action, hook_input.get("hook_event_name")) in {
+        ("check", "SessionStart"), ("memory-nudge", "UserPromptSubmit"),
+        ("check", "PostToolUse"), ("obs", "Stop"),
+    }:
+        try:
+            from . import paste_history
+
+            paste_history.handle(hook_input, action, config.get_agent_id(), config.get_root() / "agents")
+        except Exception:
+            print("[paste-history] display unavailable; existing hook continues", file=sys.stderr)
+
     if action == "check":
+        # The lore rides the `check` hook, not `register`: a spawned seat's boot
+        # output from `register` (brief, index screen, architecture, banner) is
+        # ~30 KB, which Claude Code persists to a file and shows as a 2 KB preview,
+        # so anything printed late there is never seen. `check` prints nothing at
+        # SessionStart, so the lore arrives as its own small inline attachment.
+        # A subagent has no transcript_path and, like `register`, gets none.
+        if hook_input.get("hook_event_name") == "SessionStart" and hook_input.get("transcript_path"):
+            _print_lore(config.get_agent_id())
         check_inbox()
         update_heartbeat()
+    elif action in ("register", "register-quiet") and not hook_input and not (
+        os.environ.get("LITEHARNESS_CLI") == "litecode" or os.environ.get("LITECODE_SESSION_ID")
+    ):
+        # T916-B: run by hand, there is no hook JSON and so no session id to
+        # register under. It used to return silently (read as "done"), or, with
+        # LITEHARNESS_TRANSCRIPT_PATH set, register a model=unknown row.
+        print(_MANUAL_REGISTER_REFUSAL, file=sys.stderr)
+        sys.exit(1)
+    elif action == "doctrine":
+        reload_doctrine(sys.argv[2:])
     elif action == "register":
         # Sub-agents (spawned via Agent tool) trigger SessionStart hooks too,
         # but they shouldn't register — only top-level sessions should.
@@ -2888,6 +3762,8 @@ def main() -> None:
         if not transcript and not is_litecode:
             # Silent exit — sub-agent, don't pollute the agents directory
             return
+        if is_litecode:
+            _print_lore(config.get_agent_id())  # leads the output; the guard keeps it once if LiteCode also runs `check`
         register_presence()
     elif action == "register-quiet":
         # Register without printing identity block (for CLIs that ignore stdout)
@@ -2984,8 +3860,20 @@ def main() -> None:
                 file=sys.stderr,
             )
             return
-        print(f"[LITEHARNESS] watch-auto resolved agent id from environment: {auto_id}")
-        watch_inbox(override_agent_id=auto_id)
+        # 🔴 T418. The env chain above matches config.get_agent_id() exactly, and
+        # that was never the gap — register's PID-AWARE step (_adopt_pid_owner)
+        # writes to os.environ, which this process, launched separately, cannot
+        # see. Reconcile against the registry before arming.
+        resolved, note = _watch_identity_after_supersede(auto_id)
+        if note:
+            print(note, file=sys.stderr)
+        if resolved is None:
+            return
+        print(f"[LITEHARNESS] watch-auto resolved agent id from environment: {resolved}")
+        # T563: keep asking. On a /resume the registration this resolution needs
+        # lands ~21 s AFTER this point, so the answer above can be right-by-rule
+        # and wrong-in-fact.
+        watch_inbox(override_agent_id=resolved, reresolve_auto_id=auto_id)
     elif action == "deregister":
         deregister()
     elif action == "bridge":
@@ -2993,7 +3881,7 @@ def main() -> None:
     elif action == "stop-failure":
         log_stop_failure(hook_input)
     elif action == "worktree-create":
-        register_worktree(hook_input)
+        sys.exit(create_worktree(hook_input))
     elif action == "worktree-remove":
         deregister_worktree(hook_input)
     elif action == "task-created":
@@ -3004,11 +3892,31 @@ def main() -> None:
         memory_nudge()
     elif action == "obs":
         event_type = sys.argv[2] if len(sys.argv) > 2 else hook_input.get("hook_event_name", "")
+        if event_type == "Stop":
+            # T660: a seat that stops looks exactly like a seat that is waiting,
+            # and the orchestrator only finds out by noticing. Rides the same
+            # universally-wired obs dispatch the kanban bridge does, so it is
+            # live for every seat with no hooks.json change.
+            from .stop_forward import forward_stop
+
+            try:
+                forward_stop(hook_input)
+            except Exception as exc:  # a hook must never take the seat down
+                print(f"[stop-forward] {exc}")
         if event_type == "TaskCompleted":
             # Kanban bridge rides the universally-wired obs dispatch — live for
             # every session immediately, no hooks.json change needed.
             sync_task_completed(hook_input)
         if event_type:
+            if event_type == "PreToolUse":
+                try:
+                    warnings = pretooluse_guard(hook_input)
+                except Exception:  # a guard must never take the seat down
+                    warnings = []
+                if warnings:
+                    text = "\n".join(warnings)
+                    print(json.dumps({"systemMessage": text, "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse", "additionalContext": text}}))
             emit_obs_event(hook_input, event_type)
     elif action == "compact-backup":
         compact_backup(hook_input)

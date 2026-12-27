@@ -31,11 +31,71 @@ def ensure_dirs() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
+def message_body(msg: dict) -> str:
+    """The text of a message, whichever producer wrote it.
+
+    The Python CLI writes top-level `body`; LiteSuite's GlobalInbox (seat-message,
+    e.g. the image editor's "Send to agent") nests it as `payload.text`.
+    """
+    body = msg.get("body") or ""
+    if not body:
+        payload = msg.get("payload") or {}
+        if isinstance(payload, dict):
+            body = payload.get("text") or payload.get("body") or ""
+    return body if isinstance(body, str) else str(body)
+
+
+def message_time(msg: dict) -> str:
+    """ISO-8601 UTC time of a message: top-level `timestamp`, else GlobalInbox's epoch-ms `ts`."""
+    stamp = msg.get("timestamp")
+    if isinstance(stamp, str) and stamp:
+        return stamp
+    ts = msg.get("ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        try:
+            return datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            pass
+    return ""
+
+
 def make_filename(priority: str = "normal") -> str:
     """Generate a message filename: <timestamp>__<priority>__<uuid>.json"""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     uid = uuid.uuid4().hex[:12]
     return f"{ts}__{priority}__{uid}.json"
+
+
+#: The label written when a caller names none. Unchanged since the field existed.
+DEFAULT_MSG_TYPE = "notification"
+
+#: The labels `send` accepts, in their canonical spelling.
+#:
+#: A message's `type` was FREE-FORM and the CLI could not set it at all, so every
+#: CLI send wrote DEFAULT_MSG_TYPE and no consumer could ever tell a question from
+#: a result. LiteSuite's voice announcer wanted exactly that distinction and
+#: measured the cost: across 105 live messages on 2026-09-06 the field held only
+#: "seat-message" (93), "notification" (11) and "message" (1) — three labels, none
+#: of them chosen by the sender.
+#:
+#: A CLOSED SET IS THE POINT. Free-form was not a feature; it is why nothing could
+#: be built on the field. A typo like "REUSLT" would otherwise be accepted, stored,
+#: and silently read as an ordinary message forever.
+MESSAGE_TYPES = ("QUESTION", "ANSWER", "TASK", "RESULT", "PROGRESS", DEFAULT_MSG_TYPE)
+
+
+def canonical_msg_type(label: str) -> Optional[str]:
+    """The canonical spelling of `label`, or None when it is not a known type.
+
+    Matching is case-insensitive so a caller need not remember that five labels
+    are upper-case and the default is not; the value STORED is always the
+    canonical one, so consumers can compare exactly.
+    """
+    stripped = label.strip()
+    for known in MESSAGE_TYPES:
+        if stripped.lower() == known.lower():
+            return known
+    return None
 
 
 def send(
@@ -46,13 +106,15 @@ def send(
     thread_id: Optional[str] = None,
     reply_to: Optional[str] = None,
     priority: str = "normal",
-    msg_type: str = "notification",
+    msg_type: str = DEFAULT_MSG_TYPE,
     project: Optional[str] = None,
     ttl_minutes: int = DEFAULT_TTL_MINUTES,
     cli: str = "unknown",
     model: str = "unknown",
     surface: Optional[str] = None,
     originator: Optional[str] = None,
+    direct: bool = False,
+    forwarded_for: Optional[str] = None,
 ) -> str:
     """
     Send a message to another agent's inbox.
@@ -65,6 +127,13 @@ def send(
     msg_id = str(uuid.uuid4())
     filename = make_filename(priority)
 
+    from .clerk_route import routing_config, route_recipient, clerk_is_live
+
+    # routing_config decides at this moment whether the addressee is a live orchestrator; a stored
+    # orchestrator id is never what routes a message.
+    to_agent, original_to = route_recipient(
+        from_agent, to_agent, direct, forwarded_for, routing_config(to_agent), clerk_is_live,
+    )
     message = {
         "id": msg_id,
         "from": from_agent,
@@ -80,6 +149,12 @@ def send(
         "cli": cli,
         "model": model,
     }
+    if original_to:
+        message["original_to"] = original_to
+    if direct:
+        message["direct"] = True
+    if forwarded_for:
+        message["forwarded_for"] = forwarded_for
     if surface:
         message["surface"] = surface
     if originator:

@@ -59,10 +59,11 @@ class PresenceLivenessTests(unittest.TestCase):
         self.assertNotIn("watcher_pid", presence)
 
     def test_heartbeat_keeps_session_pid_and_writes_watcher_pid(self) -> None:
+        owner_pid = hooks.os.getpid()  # This control requires a live owner.
         path = self._presence_path("agent-123")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"agent_id": "agent-123", "session_pid": 12345, "last_seen": "old"}),
+            json.dumps({"agent_id": "agent-123", "session_pid": owner_pid, "last_seen": "old"}),
             encoding="utf-8",
         )
 
@@ -74,7 +75,7 @@ class PresenceLivenessTests(unittest.TestCase):
                     hooks.update_heartbeat(is_watcher=True)
 
         presence = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(presence["session_pid"], 12345)
+        self.assertEqual(presence["session_pid"], owner_pid)
         self.assertEqual(presence["watcher_pid"], 999)
         self.assertEqual(presence["watcher_ppid"], 111)
         self.assertNotIn("pid", presence)
@@ -143,7 +144,16 @@ class PresenceLivenessTests(unittest.TestCase):
         finally:
             sys.argv = original_argv
 
-        watch_inbox.assert_called_once_with(override_agent_id="agent-123")
+        # T563 added `reresolve_auto_id`: watch-auto now keeps asking who owns
+        # its pid for a bounded window, because on a /resume the registration it
+        # needs lands ~21 s AFTER it arms. This arm is about WHICH ID watch-auto
+        # resolves, and that is unchanged — the extra kwarg is asserted here
+        # rather than loosened away with ANY, so that silently dropping the
+        # re-resolve (which would make the whole feature dead code) fails here
+        # too and not only in test_watch_auto_resume_identity.py.
+        watch_inbox.assert_called_once_with(
+            override_agent_id="agent-123", reresolve_auto_id="agent-123"
+        )
 
 
 if __name__ == "__main__":

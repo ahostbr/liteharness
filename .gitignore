@@ -10,6 +10,21 @@ dist/
 venv/
 env/
 
+# Catalog runtime databases are never public source (including SQLite sidecars).
+# Wheel exclusions alone cannot prevent an accidental git add after a sync.
+/liteharness/catalog/**/*.[dD][bB]
+/liteharness/catalog/**/*.[dD][bB]-[wW][aA][lL]
+/liteharness/catalog/**/*.[dD][bB]-[sS][hH][mM]
+/liteharness/catalog/**/*.[dD][bB]-[jJ][oO][uU][rR][nN][aA][lL]
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]-[wW][aA][lL]
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]-[sS][hH][mM]
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]-[jJ][oO][uU][rR][nN][aA][lL]
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]3
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]3-[wW][aA][lL]
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]3-[sS][hH][mM]
+/liteharness/catalog/**/*.[sS][qQ][lL][iI][tT][eE]3-[jJ][oO][uU][rR][nN][aA][lL]
+
 # Test
 .pytest_cache/
 .coverage
@@ -27,6 +42,8 @@ Thumbs.db
 desktop.ini
 
 # Local
+# Checkout-local operational state is not public source; tracked files remain guarded.
+/.liteharness/
 .liteeditor/
 *.zip
 *.log
@@ -43,16 +60,18 @@ liteharness/catalog/skills/streaming-sl-obs/
 liteharness/catalog/skills/ls-release-litesuite/
 
 # Operator-internal architecture reference — never vendor into the public catalog.
-# Ryan's ruling 2026-08-16. Also removed from PUBLIC_SKILLS and added to
+# Catalog policy: also removed from PUBLIC_SKILLS and added to
 # PRIVATE_SKILLS in scripts/sync_catalog.py; the gitignore alone would not have
 # stopped the sync from vendoring it.
 liteharness/catalog/skills/ls-arch-opus/
 
 # The whole ls-arch* family is operator-internal — it reads LiteSuite's own
-# docs/architecture/ tree. Ryan's ruling 2026-08-16: none of it ships until
-# end-user arch docs are generated per project by that user's own Sentinel.
+# docs/architecture/ tree. None of it ships until end-user architecture docs
+# are generated per project by that user's own orchestrator.
 # Also removed from PUBLIC_SKILLS and added to PRIVATE_SKILLS in
 # scripts/sync_catalog.py — the gitignore alone does not stop the vendor step.
+# ls-arch-gen is public and is NOT excluded here (see PUBLIC_SKILLS).
 liteharness/catalog/skills/ls-arch/
 liteharness/catalog/skills/ls-arch-fable/
-liteharness/catalog/skills/ls-arch-gen/
+# paste_history hook state (written into each seat's cwd; blocks git worktree remove)
+.litesuite/theater/pastes/

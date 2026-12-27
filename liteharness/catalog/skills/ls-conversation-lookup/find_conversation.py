@@ -1,4 +1,4 @@
-"""Find Claude Code conversation JSONL files by short ID prefix.
+"""Find and search Claude Code and Codex conversation archives.
 
 Usage:
     python find_conversation.py <id-prefix>                  # lookup only
@@ -17,6 +17,8 @@ Usage:
     python find_conversation.py --index-embeddings --force   # force full embedding rebuild
     python find_conversation.py --index-memory               # build/update memory .md index
     python find_conversation.py --index-memory --force       # force full memory rebuild
+    python find_conversation.py --search "literal" --packet   # exact-first evidence JSON
+    python find_conversation.py --backfill-provenance         # explicit human-only line recovery
     python find_conversation.py --stats                      # show index statistics
 """
 import sys
@@ -29,20 +31,23 @@ import time
 import urllib.request
 
 # Fix Windows console encoding for Unicode output
-if sys.platform == "win32":
+if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 from pathlib import Path
 from datetime import datetime, timedelta
 from collections import Counter
+from types import SimpleNamespace
+from conversation_sources import conversation_files, identity, normalized_records, serialized_index
 
 LM_STUDIO_URL = "http://localhost:1234/v1"
 SCRIPT_DIR = Path(__file__).parent
-DB_PATH = SCRIPT_DIR / "convo_index.db"
-PROJECTS_DIR = Path.home() / ".claude" / "projects"
+DATA_DIR = Path(os.environ.get("LITEHARNESS_CONVO_HOME", Path.home() / ".liteharness" / "conversations"))
+DB_PATH = DATA_DIR / "convo_index.db"
+PROJECTS_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects"
 
 # Embedding config — all-MiniLM-L6-v2 (384 dims)
-# Stored in LiteSuite's model directory so end users auto-download on first use
+# Installed explicitly in conversation home; keyword-only profiles need no weights.
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 EMBEDDING_DIM = 384
 EMBEDDING_BATCH_SIZE = 64
@@ -57,8 +62,21 @@ LITESUITE_MODEL_DIR = None  # None = use sentence-transformers default cache
 SKIP_PATTERNS = ["litegauntlet", "AppData-Local-Temp"]
 
 # Auto-index staleness
-INDEX_STALENESS_FILE = SCRIPT_DIR / ".last_indexed"
+INDEX_STALENESS_FILE = DATA_DIR / ".last_indexed"
+EVIDENCE_SCAN_MAX_BYTES = 8 * 1024 * 1024
+EVIDENCE_SCAN_MAX_SECONDS = 1.0
 INDEX_STALENESS_SEC = 300  # 5 minutes
+
+# The index skips a file whose mtime has not moved, so a parser change never
+# reaches it. Each indexed_files/embedded_files row records the parser that
+# wrote it. Version 2 reads queued_command attachments (messages typed
+# mid-turn): a row from an older parser is re-parsed if its file holds one,
+# whatever its mtime. A file without the marker yields the same rows under
+# either version, so its row is only re-stamped. An older copy of this tool
+# rewrites the row without the column, which leaves it NULL: that one file is
+# re-parsed on the next pass.
+PARSER_VERSION = 2
+PARSER_REPARSE_MARKER = b'queued_command'
 
 
 def _check_and_auto_index():
@@ -99,23 +117,15 @@ def _time_cutoff(hours=None, date=None):
 
 def find_conversations(prefix: str) -> list[dict]:
     prefix = prefix.lower().strip()
-    claude_dir = Path.home() / ".claude" / "projects"
-    if not claude_dir.exists():
-        return []
-
     results = []
-    for project_dir in claude_dir.iterdir():
-        if not project_dir.is_dir():
+    for file in conversation_files():
+        provider, conv_id, project = identity(file)
+        if not conv_id.lower().startswith(prefix):
             continue
-        for f in project_dir.glob(f"{prefix}*.jsonl"):
-            stat = f.stat()
-            results.append({
-                "path": str(f),
-                "project": project_dir.name,
-                "uuid": f.stem,
-                "size_bytes": stat.st_size,
-                "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
-            })
+        stat = file.stat()
+        results.append({"path": str(file), "project": project, "uuid": conv_id,
+                        "provider": provider, "size_bytes": stat.st_size,
+                        "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")})
 
     results.sort(key=lambda r: r["modified"], reverse=True)
     return results
@@ -130,16 +140,7 @@ def format_size(b: int) -> str:
 
 
 def extract_transcript(jsonl_path: str) -> dict:
-    entries = []
-    with open(jsonl_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    entries = list(normalized_records(jsonl_path))
 
     type_counts = Counter(e.get("type", "unknown") for e in entries)
     tool_names = []
@@ -267,9 +268,10 @@ def summarize_with_llm(transcript: str, project: str) -> str:
 
 # ── FTS5 Search Index ───────────────────────────────────────────────────────
 
-def get_db(create=False):
+def get_db(create=False, read=False):
     """Get database connection, optionally creating schema."""
-    conn = sqlite3.connect(str(DB_PATH))
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=120)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     if create:
@@ -292,6 +294,7 @@ def get_db(create=False):
                 key TEXT PRIMARY KEY,
                 value TEXT
             );
+            CREATE INDEX IF NOT EXISTS messages_file_path ON messages(file_path);
             CREATE TABLE IF NOT EXISTS indexed_files (
                 file_path TEXT PRIMARY KEY,
                 mtime REAL,
@@ -336,7 +339,40 @@ def get_db(create=False):
             );
         """)
         conn.commit()
+        _ensure_provenance_columns(conn)
+    elif read:
+        # Connection-local read projections enforce source policy across legacy,
+        # packet, exact and vector readers without rewriting retained rows.
+        from memory_sources import policy
+        conn.create_function('memory_source_allowed', 2, policy())
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table, document in [('messages', 0), ('memory_content', 1), ('embeddings', 0)]:
+            if table not in tables:
+                continue
+            columns = {r[1] for r in conn.execute(f'PRAGMA main.table_info({table})')}
+            path = 'file_path' if 'file_path' in columns else 'NULL'
+            conn.execute(f'CREATE TEMP VIEW {table} AS SELECT rowid AS rowid, * FROM main.{table} WHERE memory_source_allowed({path}, {document})')
     return conn
+
+
+def _ensure_provenance_columns(conn):
+    """Add nullable columns atomically; old readers and retained rows remain valid."""
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        for table, columns in {
+            'messages': [('line_number', 'INTEGER'), ('byte_offset', 'INTEGER'), ('byte_length', 'INTEGER'), ('record_hash', 'TEXT'), ('source_signature', 'TEXT')],
+            'embeddings': [('file_path', 'TEXT'), ('line_start', 'INTEGER'), ('line_end', 'INTEGER'), ('byte_offset', 'INTEGER'), ('byte_length', 'INTEGER'), ('record_hash', 'TEXT'), ('source_signature', 'TEXT')],
+            'indexed_files': [('parser_version', 'INTEGER')],
+            'embedded_files': [('parser_version', 'INTEGER')],
+        }.items():
+            existing = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+            for name, kind in columns:
+                if name not in existing:
+                    conn.execute(f'ALTER TABLE {table} ADD COLUMN {name} {kind}')
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def _ensure_embedding_tables(conn):
@@ -400,106 +436,115 @@ def extract_text_from_content(content):
 
 def parse_jsonl_messages(file_path):
     """Yield (metadata, text) from a JSONL conversation file."""
-    try:
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if obj.get("type") not in ("user", "assistant"):
-                    continue
-                if obj.get("isMeta"):
-                    continue
-                message = obj.get("message", {})
-                text = extract_text_from_content(message.get("content", ""))
-                if not text or len(text.strip()) < 10:
-                    continue
-                yield {
-                    "uuid": obj.get("uuid", ""),
-                    "timestamp": obj.get("timestamp", ""),
-                    "type": obj.get("type"),
-                    "text": text,
-                }
-    except Exception as e:
-        print(f"  Warning: {file_path}: {e}", file=sys.stderr)
+    for obj in normalized_records(file_path):
+        if obj.get("isMeta"):
+            continue
+        message = obj.get("message", {})
+        text = extract_text_from_content(message.get("content", ""))
+        if not text or not text.strip():
+            continue
+        yield {"uuid": obj.get("uuid", ""), "timestamp": obj.get("timestamp", ""),
+               "type": obj.get("type"), "text": text, "line_number": obj.get("_line_number"), **{k[1:]: v for k, v in obj.items() if k in ("_byte_offset", "_byte_length", "_record_hash", "_source_signature")}}
 
 
+def _contains(path, marker):
+    with open(path, 'rb') as stream:
+        tail = b''
+        while block := stream.read(1 << 20):
+            if marker in tail + block:
+                return True
+            tail = block[1 - len(marker):]
+    return False
+
+
+def _stale_files(conn, done_table):
+    """Files whose rows are missing, older than the source, or from an older parser."""
+    done = {path: (mtime, version or 0) for path, mtime, version in
+            conn.execute(f"SELECT file_path, mtime, parser_version FROM {done_table}")}
+    all_files = list(conversation_files())
+    print(f"Found {len(all_files)} conversation files")
+    stale, restamp = [], []
+    for f in all_files:
+        mtime, version = done.get(str(f), (None, 0))
+        if mtime is None or mtime < f.stat().st_mtime:
+            stale.append(f)
+        elif version < PARSER_VERSION:
+            (stale if _contains(f, PARSER_REPARSE_MARKER) else restamp).append(f)
+    with conn:
+        conn.executemany(f"UPDATE {done_table} SET parser_version = ? WHERE file_path = ?",
+                         [(PARSER_VERSION, str(f)) for f in restamp])
+    return stale
+
+
+@serialized_index
 def cmd_index(force=False):
     """Build or incrementally update the FTS5 search index."""
     conn = get_db(create=True)
-    if force:
-        print("Force rebuild — clearing index...")
-        conn.executescript(
-            "DELETE FROM messages; DELETE FROM messages_fts; "
-            "DELETE FROM indexed_files; DELETE FROM index_meta;")
-        conn.commit()
+    try:
+        if force:
+            print("Force rebuild — clearing index...")
+            conn.executescript(
+                "DELETE FROM messages; DELETE FROM messages_fts; "
+                "DELETE FROM indexed_files; DELETE FROM index_meta;")
+            conn.commit()
 
-    indexed = dict(conn.execute("SELECT file_path, mtime FROM indexed_files"))
+        to_index = _stale_files(conn, "indexed_files")
+        if not to_index:
+            print("Index is up to date.")
+            _print_stats(conn)
+            conn.close()
+            return
 
-    all_files = [f for f in PROJECTS_DIR.rglob("*.jsonl")
-                 if not any(s in str(f) for s in SKIP_PATTERNS)]
-    print(f"Found {len(all_files)} conversation files")
+        print(f"Indexing {len(to_index)} new/modified files...")
+        total_msgs = 0
+        t0 = time.time()
 
-    to_index = [f for f in all_files
-                if str(f) not in indexed or indexed[str(f)] < f.stat().st_mtime]
-    if not to_index:
-        print("Index is up to date.")
-        _print_stats(conn)
-        conn.close()
-        return
+        for i, jsonl_path in enumerate(to_index):
+            fp = str(jsonl_path)
+            provider, conv_id, project = identity(jsonl_path)
+            source_mtime = jsonl_path.stat().st_mtime
 
-    print(f"Indexing {len(to_index)} new/modified files...")
-    total_msgs = 0
-    t0 = time.time()
-
-    for i, jsonl_path in enumerate(to_index):
-        fp = str(jsonl_path)
-        rel = jsonl_path.relative_to(PROJECTS_DIR)
-        project = rel.parts[0] if rel.parts else "unknown"
-        conv_id = jsonl_path.stem
-
-        # Remove old entries if re-indexing. Delete by file_path instead of
-        # binding every old rowid; huge conversations can exceed SQLite's
-        # variable limit when materialized into a single IN (...) clause.
-        if fp in indexed:
+            # Remove old entries if re-indexing. Delete by file_path instead of
+            # binding every old rowid; huge conversations can exceed SQLite's
+            # variable limit when materialized into a single IN (...) clause.
             conn.execute(
                 "DELETE FROM messages_fts "
                 "WHERE rowid IN (SELECT id FROM messages WHERE file_path = ?)",
                 (fp,))
             conn.execute("DELETE FROM messages WHERE file_path = ?", (fp,))
 
-        msg_count = 0
-        for msg in parse_jsonl_messages(jsonl_path):
+            msg_count = 0
+            for msg in parse_jsonl_messages(jsonl_path):
+                conn.execute(
+                    "INSERT INTO messages (conversation_id, project, message_uuid, "
+                    "timestamp, msg_type, file_path, line_number, byte_offset, byte_length, record_hash, source_signature) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (conv_id, project, msg["uuid"], msg["timestamp"], msg["type"], fp, msg["line_number"], msg["byte_offset"], msg["byte_length"], msg["record_hash"], msg["source_signature"]))
+                rowid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute("INSERT INTO messages_fts (rowid, content) VALUES (?,?)",
+                             (rowid, msg["text"]))
+                msg_count += 1
+
             conn.execute(
-                "INSERT INTO messages (conversation_id, project, message_uuid, "
-                "timestamp, msg_type, file_path) VALUES (?,?,?,?,?,?)",
-                (conv_id, project, msg["uuid"], msg["timestamp"], msg["type"], fp))
-            rowid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            conn.execute("INSERT INTO messages_fts (rowid, content) VALUES (?,?)",
-                         (rowid, msg["text"]))
-            msg_count += 1
-
-        conn.execute(
-            "INSERT OR REPLACE INTO indexed_files (file_path, mtime, msg_count) "
-            "VALUES (?,?,?)", (fp, jsonl_path.stat().st_mtime, msg_count))
-        total_msgs += msg_count
-
-        if (i + 1) % 50 == 0:
+                "INSERT OR REPLACE INTO indexed_files (file_path, mtime, msg_count, parser_version) "
+                "VALUES (?,?,?,?)", (fp, source_mtime, msg_count, PARSER_VERSION))
+            total_msgs += msg_count
             conn.commit()
-            print(f"  [{i+1}/{len(to_index)}] {total_msgs:,} messages...")
 
-    conn.commit()
-    conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_indexed', ?)",
-                 (datetime.now().isoformat(),))
-    conn.commit()
-    print(f"\nDone: {total_msgs:,} messages from {len(to_index)} files in {time.time()-t0:.1f}s")
-    _print_stats(conn)
-    conn.close()
-    _touch_staleness_file()
+            if (i + 1) % 50 == 0:
+                conn.commit()
+                print(f"  [{i+1}/{len(to_index)}] {total_msgs:,} messages...")
+
+        conn.commit()
+        conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_indexed', ?)",
+                     (datetime.now().isoformat(),))
+        conn.commit()
+        print(f"\nDone: {total_msgs:,} messages from {len(to_index)} files in {time.time()-t0:.1f}s")
+        _print_stats(conn)
+        conn.close()
+        _touch_staleness_file()
+
+    finally:
+        conn.close()
 
 
 def cmd_search(query, top_n=10, project_filter=None, msg_type=None, hours=None, date=None):
@@ -508,7 +553,7 @@ def cmd_search(query, top_n=10, project_filter=None, msg_type=None, hours=None, 
         print("No index found. Run with --index first.")
         sys.exit(1)
 
-    conn = get_db()
+    conn = get_db(read=True)
     t_after, t_before = _time_cutoff(hours, date)
 
     # Build FTS5 query
@@ -571,7 +616,9 @@ def cmd_search(query, top_n=10, project_filter=None, msg_type=None, hours=None, 
     print(f"Found {len(results)} matches across {len(seen)} conversations")
     print(f"Top {len(deduped)} (best per conversation):\n")
 
+    from lookup_events import add_hit
     for i, (_, conv_id, project, timestamp, mtype, file_path, snippet, rank) in enumerate(deduped):
+        add_hit(file_path, conv_id, snippet)
         ts = ""
         if timestamp:
             try:
@@ -604,23 +651,24 @@ def _blob_to_vec(blob):
 
 
 def _load_embedder():
-    """Load sentence-transformers model (singleton, lazy).
+    """Lazily load the explicitly installed optional CPU ONNX model.
 
-    Uses the sentence-transformers default cache directory.
-    Set SENTENCE_TRANSFORMERS_HOME to override the cache location.
-    Auto-downloads on first use — no separate setup needed.
-
-    Prerequisites: pip install sentence-transformers
+    The default path never downloads: use the explicit Memory Install action.
+    The historical sentence-transformers override remains an opt-in legacy CLI
+    compatibility path; the app-owned semantic runner always selects ONNX.
     """
-    from sentence_transformers import SentenceTransformer
     if not hasattr(_load_embedder, "_model"):
-        cache_dir = os.environ.get("SENTENCE_TRANSFORMERS_HOME")
-        cache_label = cache_dir if cache_dir else "sentence-transformers default"
-        print(f"Loading embedding model: {EMBEDDING_MODEL} (cache: {cache_label})...")
-        _load_embedder._model = SentenceTransformer(
-            EMBEDDING_MODEL, cache_folder=cache_dir
-        )
-        print(f"  Loaded ({_load_embedder._model.get_sentence_embedding_dimension()} dims)")
+        backend = os.environ.get("LITEHARNESS_CONVO_EMBED_BACKEND", "onnx")
+        if backend == "onnx":
+            from embedding_backend import OnnxEmbedder
+            _load_embedder._model = OnnxEmbedder()
+        elif backend == "sentence-transformers":
+            from sentence_transformers import SentenceTransformer
+            _load_embedder._model = SentenceTransformer(
+                EMBEDDING_MODEL, cache_folder=os.environ.get("SENTENCE_TRANSFORMERS_HOME"))
+        else:
+            raise ValueError("LITEHARNESS_CONVO_EMBED_BACKEND must be onnx or sentence-transformers")
+        print(f"Loaded {EMBEDDING_MODEL} ({backend}, 384 dims)")
     return _load_embedder._model
 
 
@@ -649,111 +697,78 @@ def _chunk_conversation(file_path):
             "text": chunk_text,
             "ts_start": group[0].get("timestamp", ""),
             "ts_end": group[-1].get("timestamp", ""),
+            "line_start": group[0]["line_number"],
+            "line_end": group[-1]["line_number"],
+            "byte_offset": group[0]["byte_offset"],
+            "byte_length": (group[-1]["byte_offset"] + group[-1]["byte_length"] - group[0]["byte_offset"]) if all(m.get("byte_offset") is not None and m.get("byte_length") is not None for m in group) else None,
+            "source_signature": group[0]["source_signature"],
         })
+    import hashlib
+    with open(file_path, 'rb') as stream:
+        for chunk in chunks:
+            chunk['record_hash'] = None
+            if chunk['byte_offset'] is not None and chunk['byte_length'] is not None:
+                stream.seek(chunk['byte_offset'])
+                chunk['record_hash'] = hashlib.sha256(stream.read(chunk['byte_length'])).hexdigest()
     return chunks
 
 
+@serialized_index
 def cmd_index_embeddings(force=False):
     """Build or incrementally update vector embeddings for conversations."""
     conn = get_db(create=True)
-    _ensure_embedding_tables(conn)
+    try:
+        _ensure_embedding_tables(conn)
 
-    if force:
-        print("Force rebuild — clearing embeddings...")
-        conn.executescript("DELETE FROM embeddings; DELETE FROM embedded_files;")
-        conn.commit()
+        if force:
+            print("Force rebuild — clearing embeddings...")
+            conn.executescript("DELETE FROM embeddings; DELETE FROM embedded_files;")
+            conn.commit()
 
-    embedded = dict(conn.execute("SELECT file_path, mtime FROM embedded_files").fetchall())
+        to_embed = _stale_files(conn, "embedded_files")
+        if not to_embed:
+            print("Embeddings are up to date.")
+            _print_embedding_stats(conn)
+            conn.close()
+            return
 
-    all_files = [f for f in PROJECTS_DIR.rglob("*.jsonl")
-                 if not any(s in str(f) for s in SKIP_PATTERNS)]
-    print(f"Found {len(all_files)} conversation files")
-
-    to_embed = [f for f in all_files
-                if str(f) not in embedded or embedded[str(f)] < f.stat().st_mtime]
-    if not to_embed:
-        print("Embeddings are up to date.")
+        print(f"Embedding {len(to_embed)} new/modified files...")
+        model = _load_embedder()
+        total_chunks = 0
+        t0 = time.time()
+        for i, jsonl_path in enumerate(to_embed):
+            fp = str(jsonl_path)
+            provider, conv_id, project = identity(jsonl_path)
+            source_mtime = jsonl_path.stat().st_mtime
+            chunks = _chunk_conversation(jsonl_path)
+            # Encode before the transaction. A failed batch must not mark the file
+            # complete or destroy the previous vectors.
+            vectors = model.encode([c["text"] for c in chunks],
+                                   convert_to_numpy=True, batch_size=EMBEDDING_BATCH_SIZE) if chunks else []
+            with conn:
+                conn.execute("DELETE FROM embeddings WHERE conversation_id = ?", (conv_id,))
+                for chunk, vector in zip(chunks, vectors):
+                    conn.execute(
+                        "INSERT INTO embeddings (conversation_id, project, chunk_index, chunk_text, "
+                        "timestamp_start, timestamp_end, embedding, file_path, line_start, line_end, byte_offset, byte_length, record_hash, source_signature) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (conv_id, project, chunk["index"], chunk["text"], chunk["ts_start"],
+                         chunk["ts_end"], _vec_to_blob(vector.tolist()), fp, chunk["line_start"], chunk["line_end"], chunk["byte_offset"], chunk["byte_length"], chunk["record_hash"], chunk["source_signature"]))
+                conn.execute(
+                    "INSERT OR REPLACE INTO embedded_files (file_path, mtime, chunk_count, parser_version) VALUES (?,?,?,?)",
+                    (fp, source_mtime, len(chunks), PARSER_VERSION))
+            total_chunks += len(chunks)
+            if (i + 1) % 10 == 0:
+                elapsed = time.time() - t0
+                print(f"  [{i+1}/{len(to_embed)}] {total_chunks:,} chunks ({total_chunks/max(elapsed,0.001):.0f}/s)...", flush=True)
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_embedded', ?)",
+                         (datetime.now().isoformat(),))
+        print(f"Done: {total_chunks:,} chunks in {time.time()-t0:.1f}s")
         _print_embedding_stats(conn)
         conn.close()
-        return
 
-    print(f"Embedding {len(to_embed)} new/modified files...")
-    model = _load_embedder()
-    total_chunks = 0
-    t0 = time.time()
-
-    batch_texts = []
-    batch_meta = []
-
-    for i, jsonl_path in enumerate(to_embed):
-        fp = str(jsonl_path)
-        rel = jsonl_path.relative_to(PROJECTS_DIR)
-        project = rel.parts[0] if rel.parts else "unknown"
-        conv_id = jsonl_path.stem
-
-        # Remove old embeddings if re-indexing
-        if fp in embedded:
-            conn.execute("DELETE FROM embeddings WHERE conversation_id = ?", (conv_id,))
-
-        chunks = _chunk_conversation(jsonl_path)
-        for chunk in chunks:
-            batch_texts.append(chunk["text"])
-            batch_meta.append({
-                "conv_id": conv_id,
-                "project": project,
-                "chunk_index": chunk["index"],
-                "chunk_text": chunk["text"],
-                "ts_start": chunk["ts_start"],
-                "ts_end": chunk["ts_end"],
-            })
-
-        # Flush batch when large enough
-        if len(batch_texts) >= EMBEDDING_BATCH_SIZE:
-            embeddings = model.encode(batch_texts, convert_to_numpy=True, batch_size=EMBEDDING_BATCH_SIZE)
-            for emb, meta in zip(embeddings, batch_meta):
-                conn.execute(
-                    "INSERT OR REPLACE INTO embeddings "
-                    "(conversation_id, project, chunk_index, chunk_text, "
-                    "timestamp_start, timestamp_end, embedding) VALUES (?,?,?,?,?,?,?)",
-                    (meta["conv_id"], meta["project"], meta["chunk_index"],
-                     meta["chunk_text"], meta["ts_start"], meta["ts_end"],
-                     _vec_to_blob(emb.tolist())))
-            total_chunks += len(batch_texts)
-            batch_texts.clear()
-            batch_meta.clear()
-
-        conn.execute(
-            "INSERT OR REPLACE INTO embedded_files (file_path, mtime, chunk_count) "
-            "VALUES (?,?,?)", (fp, jsonl_path.stat().st_mtime, len(chunks)))
-
-        if (i + 1) % 100 == 0:
-            conn.commit()
-            elapsed = time.time() - t0
-            rate = total_chunks / elapsed if elapsed > 0 else 0
-            print(f"  [{i+1}/{len(to_embed)}] {total_chunks:,} chunks ({rate:.0f} chunks/s)...")
-
-    # Flush remaining
-    if batch_texts:
-        embeddings = model.encode(batch_texts, convert_to_numpy=True, batch_size=EMBEDDING_BATCH_SIZE)
-        for emb, meta in zip(embeddings, batch_meta):
-            conn.execute(
-                "INSERT OR REPLACE INTO embeddings "
-                "(conversation_id, project, chunk_index, chunk_text, "
-                "timestamp_start, timestamp_end, embedding) VALUES (?,?,?,?,?,?,?)",
-                (meta["conv_id"], meta["project"], meta["chunk_index"],
-                 meta["chunk_text"], meta["ts_start"], meta["ts_end"],
-                 _vec_to_blob(emb.tolist())))
-        total_chunks += len(batch_texts)
-
-    conn.commit()
-    conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_embedded', ?)",
-                 (datetime.now().isoformat(),))
-    conn.commit()
-    elapsed = time.time() - t0
-    print(f"\nDone: {total_chunks:,} chunks from {len(to_embed)} files in {elapsed:.1f}s "
-          f"({total_chunks/elapsed:.0f} chunks/s)")
-    _print_embedding_stats(conn)
-    conn.close()
+    finally:
+        conn.close()
 
 
 def cmd_search_semantic(query, top_n=10, project_filter=None, hours=None, date=None):
@@ -762,7 +777,7 @@ def cmd_search_semantic(query, top_n=10, project_filter=None, hours=None, date=N
         print("No index found. Run with --index-embeddings first.")
         sys.exit(1)
 
-    conn = get_db()
+    conn = get_db(read=True)
     _ensure_embedding_tables(conn)
 
     emb_count = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
@@ -778,7 +793,8 @@ def cmd_search_semantic(query, top_n=10, project_filter=None, hours=None, date=N
     query_norm = query_vec / (np.linalg.norm(query_vec) + 1e-8)
 
     # Load all embeddings (brute-force cosine — fast enough for ~100K chunks)
-    sql = "SELECT id, conversation_id, project, chunk_index, chunk_text, timestamp_start, embedding FROM embeddings"
+    path_column = 'file_path' if 'file_path' in {r[1] for r in conn.execute('PRAGMA table_info(embeddings)')} else 'NULL'
+    sql = f"SELECT id, conversation_id, project, chunk_index, chunk_text, timestamp_start, embedding, {path_column} FROM embeddings"
     clauses = []
     params = []
     if project_filter:
@@ -821,11 +837,13 @@ def cmd_search_semantic(query, top_n=10, project_filter=None, hours=None, date=N
     # Best per conversation
     seen = {}
     results = []
+    from lookup_events import add_hit
     for idx in ranked:
         cid = conv_ids[idx]
         if cid not in seen:
             seen[cid] = True
             results.append((cid, projects[idx], timestamps[idx], texts[idx], float(scores[idx])))
+            add_hit(rows[idx][7], cid, texts[idx])
         if len(results) >= top_n:
             break
 
@@ -839,7 +857,7 @@ def cmd_search_hybrid(query, top_n=10, project_filter=None, msg_type=None, bm25_
         print("No index found. Run with --index and --index-embeddings first.")
         sys.exit(1)
 
-    conn = get_db()
+    conn = get_db(read=True)
     _ensure_embedding_tables(conn)
 
     import numpy as np
@@ -853,7 +871,7 @@ def cmd_search_hybrid(query, top_n=10, project_filter=None, msg_type=None, bm25_
     bm25_sql = """
         SELECT m.conversation_id, m.project, m.timestamp,
                snippet(messages_fts, 0, '>>>', '<<<', '...', 64) as snippet,
-               bm25(messages_fts) as rank
+               bm25(messages_fts) as rank, m.file_path
         FROM messages_fts
         JOIN messages m ON m.id = messages_fts.rowid
         WHERE messages_fts MATCH ?
@@ -881,21 +899,28 @@ def cmd_search_hybrid(query, top_n=10, project_filter=None, msg_type=None, bm25_
     # Aggregate BM25: best score per conversation (bm25 returns negative, lower=better)
     bm25_scores = {}
     bm25_snippets = {}
-    for cid, proj, ts, snippet, rank in bm25_rows:
+    hit_paths = {}
+    for cid, proj, ts, snippet, rank, path in bm25_rows:
         score = abs(rank)
         if cid not in bm25_scores or score > bm25_scores[cid]:
             bm25_scores[cid] = score
             bm25_snippets[cid] = (proj, ts, snippet)
+            hit_paths[cid] = path
 
     # ── Vector pass ──
     emb_count = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
     vec_scores = {}
+    if emb_count == 0:
+        from lookup_events import fallback_keyword
+        fallback_keyword()
+        print("[hybrid] No vectors indexed; returning keyword-only results. Run --index-embeddings.", file=sys.stderr)
     if emb_count > 0:
         model = _load_embedder()
         query_vec = model.encode(query, convert_to_numpy=True)
         query_norm = query_vec / (np.linalg.norm(query_vec) + 1e-8)
 
-        emb_sql = "SELECT conversation_id, project, timestamp_start, chunk_text, embedding FROM embeddings"
+        path_column = 'file_path' if 'file_path' in {r[1] for r in conn.execute('PRAGMA table_info(embeddings)')} else 'NULL'
+        emb_sql = f"SELECT conversation_id, project, timestamp_start, chunk_text, embedding, {path_column} FROM embeddings"
         emb_clauses = []
         emb_params = []
         if project_filter:
@@ -911,7 +936,7 @@ def cmd_search_hybrid(query, top_n=10, project_filter=None, msg_type=None, bm25_
             emb_sql += " WHERE " + " AND ".join(emb_clauses)
 
         emb_rows = conn.execute(emb_sql, emb_params).fetchall()
-        for cid, proj, ts, text, emb_blob in emb_rows:
+        for cid, proj, ts, text, emb_blob, path in emb_rows:
             vec = np.array(_blob_to_vec(emb_blob), dtype=np.float32)
             vec_norm = vec / (np.linalg.norm(vec) + 1e-8)
             sim = float(np.dot(query_norm, vec_norm))
@@ -919,6 +944,7 @@ def cmd_search_hybrid(query, top_n=10, project_filter=None, msg_type=None, bm25_
                 vec_scores[cid] = sim
                 if cid not in bm25_snippets:
                     bm25_snippets[cid] = (proj, ts, text[:300])
+                    hit_paths[cid] = path
 
     # ── Merge scores ──
     all_cids = set(bm25_scores.keys()) | set(vec_scores.keys())
@@ -939,7 +965,10 @@ def cmd_search_hybrid(query, top_n=10, project_filter=None, msg_type=None, bm25_
         proj, ts, snippet = bm25_snippets.get(cid, ("unknown", "", ""))
         merged.append((cid, proj, ts, snippet, combined))
 
-    merged.sort(key=lambda x: x[4], reverse=True)
+    merged.sort(key=lambda x: (-x[4], x[0]))
+    from lookup_events import add_hit
+    for cid, proj, ts, snippet, score in merged[:top_n]:
+        add_hit(hit_paths.get(cid), cid, snippet)
     _print_search_results(merged[:top_n], query, "hybrid")
     conn.close()
 
@@ -1007,84 +1036,80 @@ def _parse_memory_file(file_path):
     }
 
 
+@serialized_index
 def cmd_index_memory(force=False):
     """Build or incrementally update the memory .md search index."""
     conn = get_db(create=True)
-    _ensure_memory_tables(conn)
+    try:
+        _ensure_memory_tables(conn)
 
-    if force:
-        print("Force rebuild — clearing memory index...")
-        conn.executescript(
-            "DELETE FROM memory_content; DELETE FROM memory_fts; DELETE FROM memory_files;")
-        conn.commit()
+        if force:
+            print("Force rebuild — clearing memory index...")
+            conn.executescript(
+                "DELETE FROM memory_content; DELETE FROM memory_fts; DELETE FROM memory_files;")
+            conn.commit()
 
-    indexed = dict(conn.execute("SELECT file_path, mtime FROM memory_files"))
+        indexed = dict(conn.execute("SELECT file_path, mtime FROM memory_files"))
 
-    # Find all memory .md files across all projects
-    all_memory = []
-    for project_dir in PROJECTS_DIR.iterdir():
-        if not project_dir.is_dir():
-            continue
-        memory_dir = project_dir / "memory"
-        if not memory_dir.is_dir():
-            continue
-        for md_file in memory_dir.glob("*.md"):
-            if md_file.name == "MEMORY.md":
+        # Find all memory .md files across all projects
+        from memory_sources import documents
+        all_memory = list(documents())
+
+        print(f"Found {len(all_memory)} memory files")
+
+        to_index = [(f, p) for f, p in all_memory
+                    if str(f) not in indexed or indexed[str(f)] < f.stat().st_mtime]
+        if not to_index:
+            print("Memory index is up to date.")
+            _print_memory_stats(conn)
+            conn.close()
+            return
+
+        print(f"Indexing {len(to_index)} new/modified memory files...")
+        total = 0
+        t0 = time.time()
+
+        for md_path, project in to_index:
+            fp = str(md_path)
+            parsed = _parse_memory_file(fp)
+            if not parsed:
                 continue
-            all_memory.append((md_file, project_dir.name))
 
-    print(f"Found {len(all_memory)} memory files")
+            # Remove old entry if re-indexing
+            if fp in indexed:
+                old = conn.execute(
+                    "SELECT rowid FROM memory_content WHERE file_path = ?", (fp,)).fetchone()
+                if old:
+                    conn.execute("DELETE FROM memory_fts WHERE rowid = ?", (old[0],))
+                    conn.execute("DELETE FROM memory_content WHERE rowid = ?", (old[0],))
 
-    to_index = [(f, p) for f, p in all_memory
-                if str(f) not in indexed or indexed[str(f)] < f.stat().st_mtime]
-    if not to_index:
-        print("Memory index is up to date.")
+            conn.execute(
+                "INSERT INTO memory_content (file_path, name, description, type, body) "
+                "VALUES (?,?,?,?,?)",
+                (fp, parsed["name"], parsed["description"], parsed["type"], parsed["body"]))
+            rowid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO memory_fts (rowid, name, description, type, body) VALUES (?,?,?,?,?)",
+                (rowid, parsed["name"], parsed["description"], parsed["type"], parsed["body"]))
+
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_files (file_path, project, name, description, type, mtime) "
+                "VALUES (?,?,?,?,?,?)",
+                (fp, project, parsed["name"], parsed["description"], parsed["type"],
+                 md_path.stat().st_mtime))
+            total += 1
+
+        conn.commit()
+        conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_memory_indexed', ?)",
+                     (datetime.now().isoformat(),))
+        conn.commit()
+        print(f"\nDone: {total} memory files indexed in {time.time()-t0:.1f}s")
         _print_memory_stats(conn)
         conn.close()
-        return
+        _touch_staleness_file()
 
-    print(f"Indexing {len(to_index)} new/modified memory files...")
-    total = 0
-    t0 = time.time()
-
-    for md_path, project in to_index:
-        fp = str(md_path)
-        parsed = _parse_memory_file(fp)
-        if not parsed:
-            continue
-
-        # Remove old entry if re-indexing
-        if fp in indexed:
-            old = conn.execute(
-                "SELECT rowid FROM memory_content WHERE file_path = ?", (fp,)).fetchone()
-            if old:
-                conn.execute("DELETE FROM memory_fts WHERE rowid = ?", (old[0],))
-                conn.execute("DELETE FROM memory_content WHERE rowid = ?", (old[0],))
-
-        conn.execute(
-            "INSERT INTO memory_content (file_path, name, description, type, body) "
-            "VALUES (?,?,?,?,?)",
-            (fp, parsed["name"], parsed["description"], parsed["type"], parsed["body"]))
-        rowid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        conn.execute(
-            "INSERT INTO memory_fts (rowid, name, description, type, body) VALUES (?,?,?,?,?)",
-            (rowid, parsed["name"], parsed["description"], parsed["type"], parsed["body"]))
-
-        conn.execute(
-            "INSERT OR REPLACE INTO memory_files (file_path, project, name, description, type, mtime) "
-            "VALUES (?,?,?,?,?,?)",
-            (fp, project, parsed["name"], parsed["description"], parsed["type"],
-             md_path.stat().st_mtime))
-        total += 1
-
-    conn.commit()
-    conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_memory_indexed', ?)",
-                 (datetime.now().isoformat(),))
-    conn.commit()
-    print(f"\nDone: {total} memory files indexed in {time.time()-t0:.1f}s")
-    _print_memory_stats(conn)
-    conn.close()
-    _touch_staleness_file()
+    finally:
+        conn.close()
 
 
 def cmd_search_memory(query, top_n=10, mem_type=None):
@@ -1093,7 +1118,7 @@ def cmd_search_memory(query, top_n=10, mem_type=None):
         print("No index found. Run with --index-memory first.")
         sys.exit(1)
 
-    conn = get_db()
+    conn = get_db(read=True)
     _ensure_memory_tables(conn)
 
     count = conn.execute("SELECT COUNT(*) FROM memory_content").fetchone()[0]
@@ -1135,7 +1160,9 @@ def cmd_search_memory(query, top_n=10, mem_type=None):
         return
 
     print(f"Found {len(results)} memory files matching '{query}'\n")
+    from lookup_events import add_hit
     for i, (fp, name, desc, mtype, snippet, rank) in enumerate(results):
+        add_hit(fp, fp, snippet, document=True)
         snip = snippet.replace("\\n", " ").replace("\n", " ").strip()[:300]
         proj = Path(fp).parent.parent.name.replace("C--", "").replace("E--", "").replace("-", "/")
         print(f"{'─'*70}")
@@ -1227,15 +1254,30 @@ def _print_stats(conn):
     # Show embedding stats if table exists
     _ensure_embedding_tables(conn)
     emb_count = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
-    if emb_count > 0:
-        _print_embedding_stats(conn)
+    _print_embedding_stats(conn)
+    print(f"Shared index: {DB_PATH}")
+    for label, pattern in (("Codex", "%codex%"), ("Claude", "%claude%")):
+        count = conn.execute("SELECT COUNT(*) FROM indexed_files WHERE lower(file_path) LIKE ?", (pattern,)).fetchone()[0]
+        print(f"{label} indexed files: {count:,}")
+    dates = conn.execute("SELECT MIN(timestamp), MAX(timestamp) FROM messages WHERE timestamp != ''").fetchone()
+    print(f"Message dates: {dates[0]} through {dates[1]}")
+    available = list(conversation_files())
+    embedded = dict(conn.execute("SELECT file_path, mtime FROM embedded_files"))
+    current = sum(str(file) in embedded and embedded[str(file)] >= file.stat().st_mtime
+                  for file in available)
+    print(f"Current source files embedded: {current:,}/{len(available):,}")
+
 
     # Show memory stats if table exists
     _print_memory_stats(conn)
 
 
-def main():
+def _main():
     args = sys.argv[1:]
+    # Opt-in ruling commands must never trigger the normal auto-index writer.
+    if "--index-rulings" in args or "--search-rulings" in args:
+        from ruling_index import run_cli
+        sys.exit(run_cli(args, DB_PATH))
     if not args:
         print("Usage: find_conversation.py <id-prefix> [--summarize | --extract]")
         print("       find_conversation.py --search \"query\" [-n N] [--project NAME] [--mode bm25|semantic|hybrid|memory|all]")
@@ -1246,10 +1288,15 @@ def main():
         sys.exit(1)
 
     # ── Auto-index if stale (before any search/lookup) ──────────────────
-    is_index_cmd = "--index" in args or "--index-embeddings" in args or "--index-memory" in args
+    is_index_cmd = "--backfill-provenance" in args or "--index" in args or "--index-embeddings" in args or "--index-memory" in args
     is_stats_cmd = "--stats" in args
-    if not is_index_cmd and not is_stats_cmd:
-        _check_and_auto_index()
+    if not is_index_cmd and not is_stats_cmd and "--no-refresh" not in args:
+        if "--packet" in args:
+            from contextlib import redirect_stdout
+            with redirect_stdout(sys.stderr):
+                _check_and_auto_index()
+        else:
+            _check_and_auto_index()
 
     # ── Search mode ─────────────────────────────────────────────────────
     if "--search" in args:
@@ -1283,6 +1330,13 @@ def main():
             di = args.index("--date")
             date = args[di + 1] if di + 1 < len(args) else None
 
+        if any(flag in args for flag in ('--exact-first', '--citations', '--packet')):
+            from lookup_evidence import search_evidence
+            search_evidence(SimpleNamespace(**globals()), query, top_n, project, msg_type,
+                            mode, hours, date, exact_first='--exact-first' in args or '--packet' in args,
+                            packet='--packet' in args, citations='--citations' in args or '--packet' in args)
+            return
+
         if mode == "memory":
             cmd_search_memory(query, top_n, mem_type=msg_type)
         elif mode == "all":
@@ -1297,6 +1351,11 @@ def main():
             cmd_search_hybrid(query, top_n, project, msg_type, hours=hours, date=date)
         else:
             cmd_search(query, top_n, project, msg_type, hours=hours, date=date)
+        return
+
+    if '--backfill-provenance' in args:
+        from lookup_evidence import backfill_provenance
+        backfill_provenance(SimpleNamespace(**globals()))
         return
 
     # ── Index memory mode ─────────────────────────────────────────────
@@ -1319,7 +1378,7 @@ def main():
         if not DB_PATH.exists():
             print("No index. Run --index first.")
             return
-        conn = get_db()
+        conn = get_db(read=True)
         _print_stats(conn)
         conn.close()
         return
@@ -1330,6 +1389,9 @@ def main():
     do_extract = "--extract" in args
 
     results = find_conversations(prefix)
+    from lookup_events import add_hit
+    for result in results[:10]:
+        add_hit(result["path"], result["uuid"], result["project"], source=result["provider"])
     if not results:
         print(f"No conversations found matching '{prefix}'")
         sys.exit(0)
@@ -1368,6 +1430,39 @@ def main():
         print("SUMMARY:")
         print(f"{'='*60}\n")
         print(summary)
+
+
+def main():
+    args = sys.argv[1:]
+    semantic_requested = '--index-embeddings' in args or ('--mode' in args and args.index('--mode') + 1 < len(args) and args[args.index('--mode') + 1] in ('semantic', 'hybrid'))
+    if semantic_requested:
+        from liteharness.memory_semantic import paths, readiness, base_identity, validate_environment
+        directory, owned_python, marker = paths()
+        if Path(sys.executable).resolve() != owned_python.resolve() and readiness()[0]:
+            import subprocess
+            python = validate_environment(base_identity())
+            # Delegate before creating telemetry; only the real child execution emits.
+            result = subprocess.run([str(python), '-I', '-m', 'liteharness.memory_legacy', *args], timeout=900)
+            if result.returncode:
+                raise SystemExit(result.returncode)
+            return
+    query = None
+    mode = 'keyword'
+    if '--search' in args and args.index('--search') + 1 < len(args):
+        query = args[args.index('--search') + 1]
+        if '--mode' in args and args.index('--mode') + 1 < len(args):
+            selected = args[args.index('--mode') + 1]
+            mode = selected if selected in ('semantic', 'hybrid', 'all') else 'keyword'
+        if '--exact-first' in args or '--packet' in args:
+            mode = 'exact'
+    elif args and not args[0].startswith('-'):
+        query = args[0]
+        mode = 'exact'
+    if query is None:
+        return _main()
+    from lookup_events import capture
+    with capture(query, mode):
+        return _main()
 
 
 if __name__ == "__main__":

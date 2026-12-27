@@ -16,6 +16,8 @@ from pathlib import Path
 import liteharness.config as config
 import liteharness.hooks as hooks
 import liteharness.inbox as inbox
+import liteharness.naming as naming
+import liteharness.roles as roles
 
 
 DEFAULT_ROOT = Path.home() / ".liteharness"
@@ -56,52 +58,42 @@ def current_project() -> str:
 
 
 def detect_process_context() -> dict:
+    """This process's ancestor chain (pid, parent, name, cmdline), walked
+    in-process with psutil.
+
+    T926: this was one PowerShell `Get-CimInstance Win32_Process` (WMI) query
+    per ancestor under a 5 s subprocess timeout, and that timeout was no
+    bound. The walk took 2.8 s to 49 s on the same 8-process chain from one
+    run to the next (WMI latency, so load-dependent), and a PowerShell killed
+    mid-query stayed alive ~20 s until its WMI call returned. Its stdout pipe
+    stayed open, so subprocess.run's untimed post-kill communicate() blocked
+    for 17.8 s. Registration (`start`) inherited all of it.
+    psutil.parent() also refuses a ppid whose number was reused by a newer
+    process, which the WMI walk followed blindly.
+    """
     if os.name != "nt":
         return {}
-    script = r"""
-$ErrorActionPreference = 'Stop'
-$startPid = [int]$env:LITEHARNESS_START_PID
-$seen = @{}
-$rows = @()
-$currentPid = $startPid
-while ($currentPid -and -not $seen.ContainsKey($currentPid)) {
-  $seen[$currentPid] = $true
-  $row = Get-CimInstance Win32_Process -Filter "ProcessId=$currentPid"
-  if (-not $row) { break }
-  $rows += [pscustomobject]@{
-    pid = [int]$row.ProcessId
-    parent = [int]$row.ParentProcessId
-    name = [string]$row.Name
-    cmdline = if ($null -ne $row.CommandLine) { [string]$row.CommandLine } else { '' }
-  }
-  $currentPid = [int]$row.ParentProcessId
-}
-$rows | ConvertTo-Json -Depth 4 -Compress
-"""
-    env = os.environ.copy()
-    env["LITEHARNESS_START_PID"] = str(os.getpid())
     try:
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        import psutil
+        proc = psutil.Process()
+    except Exception:  # noqa: BLE001 - never block registration
         return {}
-    if result.returncode != 0 or not result.stdout.strip():
-        return {}
-    try:
-        rows = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return {}
-    if isinstance(rows, dict):
-        rows = [rows]
-    if not isinstance(rows, list):
+    rows: list[dict] = []
+    seen: set[int] = set()
+    while proc is not None and proc.pid not in seen:
+        seen.add(proc.pid)
+        try:
+            try:
+                cmdline = " ".join(proc.cmdline())
+            except (psutil.Error, OSError):
+                cmdline = ""  # protected processes refuse their command line
+            rows.append({"pid": proc.pid, "parent": proc.ppid(), "name": proc.name(), "cmdline": cmdline})
+            proc = proc.parent()
+        # psutil 7 re-raises an unrecognised Windows error as a bare OSError
+        # (_pswindows.py:657): stop the walk, never abort registration.
+        except (psutil.Error, OSError):
+            break
+    if not rows:
         return {}
     context: dict = {"ancestry": rows}
     for row in rows:
@@ -252,15 +244,40 @@ def write_presence(agent_id: str) -> Path:
     session_pid = detected_pid or (
         existing_session_pid if isinstance(existing_session_pid, int) and existing_session_pid > 0 else None
     )
+    now = utc_now()
+    # A session on a pid the row does not name is a new registration, so it is stamped now:
+    # a row registered before its own process started is read as a pid-reuse ghost, and the
+    # live session's name would be free to take.
+    new_process = isinstance(detected_pid, int) and detected_pid > 0 and detected_pid != existing_session_pid
+    # A seat keeps the name it has: a re-run of start never renames it. A blank name is not a name.
+    existing_name = existing.get("name")
     presence = {
         "agent_id": agent_id,
+        "name": (existing_name if isinstance(existing_name, str) and existing_name.strip()
+                 else naming.get_name(agent_id)),
         "model": model,
         "project": current_project(),
-        "started_at": existing.get("started_at") or utc_now(),
-        "last_seen": utc_now(),
+        "cwd": os.getcwd(),
+        # Kept across a re-run of start in the same process (registered_at orders same-session
+        # rows), set when the row has none (that is how a row written by an older start is
+        # completed) and re-stamped when the session is a new process.
+        "registered_at": now if new_process else (existing.get("registered_at") or now),
+        "registration_source": existing.get("registration_source") or "startup",
+        "started_at": existing.get("started_at") or now,
+        "agent_last_seen": now,
         "pid": detected_pid or os.getpid(),
         **identity,
     }
+    # A hand-started session declared no role, so it gets the one every writer gives an
+    # undeclared seat (never orchestrator: readers pick the orchestrator by role). The
+    # environment is not consulted: a launching shell's LITEHARNESS_ROLE is not this seat's.
+    # A role already on the row (an explicit `register --tier`) is kept as written.
+    if existing.get("role") or existing.get("tier"):
+        for key in ("role", "tier"):
+            if key in existing:
+                presence[key] = existing[key]
+    else:
+        presence.update(roles.presence_fields(roles.DEFAULT_ROLE))
     if session_pid:
         presence["session_pid"] = session_pid
     if process_context.get("wt_process_pid"):
@@ -271,7 +288,11 @@ def write_presence(agent_id: str) -> Path:
     transcript_path = existing.get("transcript_path")
     if transcript_path:
         presence["transcript_path"] = transcript_path
-    path.write_text(json.dumps(presence, indent=2), encoding="utf-8")
+    for key in ("watcher_last_seen", "watcher_pid", "watcher_ppid"):
+        if key in existing:
+            presence[key] = existing[key]
+    config.sync_legacy_activity(presence)
+    config.atomic_write_json(path, presence)
     return path
 
 
@@ -339,15 +360,11 @@ def stop_monitor_pid(pid: object) -> None:
     if not isinstance(pid, int) or pid <= 0 or not pid_is_alive(pid):
         return
     if os.name == "nt":
+        # Not `taskkill /T`: pid reuse makes it reach unrelated older processes (T1337).
+        from liteharness.proctree import kill_true_tree
         try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-        except OSError:
+            kill_true_tree(pid)
+        except Exception:
             return
         return
     try:
@@ -364,13 +381,13 @@ def codex_monitor_status(agent_id: str) -> dict:
         stamp = None
         if presence.get("watcher_pid") == pid:
             try:
-                stamp = datetime.fromisoformat(presence["last_seen"]).timestamp()
+                stamp = datetime.fromisoformat(presence["watcher_last_seen"]).timestamp()
             except (ValueError, KeyError, TypeError):
                 pass
         return dict(agent_id=agent_id, supervisor_pid=pid, supervisor_alive=pid_is_alive(pid),
                     supervisor_updated_at=stamp, watcher_pid=pid, watcher_alive=pid_is_alive(pid),
                     watcher_updated_at=stamp, watcher_last_scan_at=stamp, last_error=None,
-                    target={}, delivery=record["delivery"])
+                    target={}, delivery=record["delivery"], watcher_freshness_verified=stamp is not None)
     # Read legacy records only to support explicit migration/stop; never launch them.
     sup = read_json_file(codex_monitor_state_path(agent_id, "supervisor.pid"))
     beat = read_json_file(codex_monitor_state_path(agent_id, "supervisor.heartbeat.json"))
@@ -379,7 +396,8 @@ def codex_monitor_status(agent_id: str) -> dict:
     return dict(agent_id=agent_id, supervisor_pid=sup.get("pid"),
                 supervisor_alive=pid_is_alive(sup.get("pid")), supervisor_updated_at=None,
                 watcher_pid=pid, watcher_alive=pid_is_alive(pid), watcher_updated_at=None,
-                watcher_last_scan_at=None, last_error=None, target={}, delivery="legacy")
+                watcher_last_scan_at=None, last_error=None, target={}, delivery="legacy",
+                watcher_freshness_verified=False)
 
 
 def format_age(timestamp: object) -> str:
@@ -411,9 +429,8 @@ def update_presence_heartbeat(agent_id: str) -> None:
         presence = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return
-    presence["last_seen"] = utc_now()
     try:
-        path.write_text(json.dumps(presence, indent=2), encoding="utf-8")
+        config.merge_presence_fields(path, {"agent_last_seen": utc_now()})
     except OSError:
         return
 
@@ -553,6 +570,8 @@ def print_codex_monitor_status(agent_id: str) -> None:
     print(f"  Delivery: {status['delivery']}")
     print(f"  Watcher: pid={status['watcher_pid']} alive={status['watcher_alive']}")
     print(f"  Heartbeat: {format_age(status['watcher_updated_at'])}")
+    if not status.get("watcher_freshness_verified"):
+        print("  Watcher freshness unverified: no valid watcher_last_seen; agent activity is not a substitute.")
     print(f"  Attached process health: {'running' if codex_monitor_is_ready(status) else 'not ready'}")
     if status["delivery"] == "desktop-turn":
         print("  Delivery proof: a new task turn containing the nonce and its recipient acknowledgement.")

@@ -1,0 +1,77 @@
+"""T2: commits carry `Agent-Role:`; the history scanner accepts it OR
+the older `Agent-Tier:` so every commit already in a repo stays readable."""
+import subprocess
+
+import pytest
+
+from liteharness.rag.scanners.git_scanner import GitScanner
+
+
+def _git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def _commit(repo, subject, trailers):
+    (repo / "f.txt").write_text(subject, encoding="utf-8")
+    _git(repo, "add", "f.txt")
+    msg = subject + "\n\nbody\n\n" + "\n".join(trailers) + "\n"
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", msg)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    _git(tmp_path, "init", "-q")
+    _commit(tmp_path, "new style", ["Agent-Name: Alpha", "Agent-Role: owner", "Task-id: T1"])
+    _commit(tmp_path, "old style", ["Agent-Name: Beta", "Agent-Tier: worker", "Task-id: T2"])
+    return tmp_path
+
+
+def _chunks(repo):
+    return {c["content"].splitlines()[0]: c["content"] for c in GitScanner(str(repo)).parse_file("__git_log__")}
+
+
+def test_both_trailers_are_parsed(repo):
+    contents = list(_chunks(repo).values())
+    new = next(c for c in contents if "Agent: Alpha" in c)
+    old = next(c for c in contents if "Agent: Beta" in c)
+    assert "Role: owner" in new
+    assert "Role: builder" in old, "an old Agent-Tier word is shown as its role"
+
+
+@pytest.mark.parametrize("trailer, expected", [
+    ("Agent-Role: owner", "owner"), ("Agent-Tier: worker", "builder"),
+])
+def test_sole_selected_trailer_is_parsed(tmp_path, trailer, expected):
+    _git(tmp_path, "init", "-q")
+    _commit(tmp_path, "single trailer", [trailer])
+    (content,) = [c["content"] for c in GitScanner(str(tmp_path)).parse_file("__git_log__")]
+    assert f"Role: {expected}" in content.splitlines()
+
+
+def test_folded_name_cannot_overwrite_the_role(tmp_path):
+    _git(tmp_path, "init", "-q")
+    _commit(tmp_path, "folded name", ["Agent-Role: owner", "Agent-Name: Alpha", " Agent-Role: critic"])
+    (content,) = [c["content"] for c in GitScanner(str(tmp_path)).parse_file("__git_log__")]
+    assert content.splitlines()[-1] == "Agent: Alpha Agent-Role: critic | Role: owner"
+
+
+def test_only_the_final_trailer_block_supplies_metadata(tmp_path):
+    _git(tmp_path, "init", "-q")
+    _commit(tmp_path, "separate blocks", ["Agent-Role: critic", "", "Agent-Role: owner"])
+    (content,) = [c["content"] for c in GitScanner(str(tmp_path)).parse_file("__git_log__")]
+    assert content.splitlines()[-1] == "Role: owner"
+    assert "critic" not in content
+
+
+def test_role_wins_when_a_commit_carries_both(tmp_path):
+    _git(tmp_path, "init", "-q")
+    _commit(tmp_path, "both", ["Agent-Name: Alpha", "Agent-Tier: worker", "Agent-Role: critic"])
+    (content,) = [c["content"] for c in GitScanner(str(tmp_path)).parse_file("__git_log__")]
+    assert "Role: critic" in content and "builder" not in content
+
+
+def test_an_unknown_trailer_value_is_kept_not_dropped(tmp_path):
+    _git(tmp_path, "init", "-q")
+    _commit(tmp_path, "odd", ["Agent-Name: Alpha", "Agent-Tier: librarian"])
+    (content,) = [c["content"] for c in GitScanner(str(tmp_path)).parse_file("__git_log__")]
+    assert "Role: librarian" in content
