@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "liteharness"
-version = "0.4.12"
+version = "0.4.12.post1"
 description = "Portable cross-CLI agent orchestration. Hook-polled inbox, conversation discovery, task tracking."
 readme = "README.md"
 license = { text = "MIT" }
@@ -42,6 +42,9 @@ liteharness = "liteharness.cli:main"
 
 [project.optional-dependencies]
 embed = ["onnxruntime>=1.18.0", "numpy>=1.26.0", "huggingface_hub>=0.23.0", "tokenizers>=0.19.0"]
+
+[tool.setuptools]
+license-files = ["LICENSE", "THIRD_PARTY.md"]
 
 [tool.setuptools.packages.find]
 include = ["liteharness*"]
